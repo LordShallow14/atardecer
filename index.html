@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d0f1e">
+  <title>Atardecer</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="icono-192.png">
+  <link rel="apple-touch-icon" href="icono-180.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Atardecer">
+  <link rel="stylesheet" href="estilos.css">
+</head>
+<body>
+  <main>
+    <header class="cabecera">
+      <h1>Atardecer</h1>
+      <p>Sube una foto del cielo y mira si vale la pena salir a verlo.</p>
+    </header>
+
+    <section class="tarjeta" aria-labelledby="t-foto">
+      <h2 id="t-foto">1. Foto del cielo</h2>
+      <label class="zona-foto" for="archivo">
+        <img id="vista" alt="Foto elegida" hidden>
+        <span id="zona-texto" class="zona-texto">
+          <strong>Elegir o tomar una foto</strong>
+          <small>Mejor mirando hacia donde se pone el sol, con el horizonte a la vista, una a tres horas antes.</small>
+        </span>
+      </label>
+      <input id="archivo" type="file" accept="image/*" class="oculto">
+      <p id="foto-resumen" class="nota" hidden></p>
+      <button id="quitar-foto" type="button" class="enlace" hidden>Quitar la foto</button>
+      <p class="nota tenue">La foto es opcional: sin ella la predicción sale solo del pronóstico.</p>
+    </section>
+
+    <section class="tarjeta" aria-labelledby="t-lugar">
+      <h2 id="t-lugar">2. Lugar y hora</h2>
+
+      <form id="form-buscar" class="fila" role="search">
+        <label class="solo-lector" for="buscar">Buscar ciudad o lugar</label>
+        <input id="buscar" type="search" placeholder="Buscar ciudad o lugar" autocomplete="off" enterkeyhint="search">
+        <button type="submit" class="secundario">Buscar</button>
+      </form>
+      <ul id="lugares" class="lugares" hidden></ul>
+      <button id="mi-ubicacion" type="button" class="secundario ancho">Usar mi ubicación</button>
+
+      <div class="rejilla">
+        <label>Latitud
+          <input id="lat" type="text" inputmode="decimal" placeholder="3.4516" autocomplete="off">
+        </label>
+        <label>Longitud
+          <input id="lon" type="text" inputmode="decimal" placeholder="-76.5320" autocomplete="off">
+        </label>
+      </div>
+      <p id="origen-lugar" class="origen" hidden></p>
+
+      <div id="datos-foto" hidden>
+        <label>Momento de la foto
+          <input id="momento" type="datetime-local">
+        </label>
+        <p id="origen-hora" class="origen" hidden></p>
+
+        <label>Dirección de la cámara, en grados (opcional)
+          <input id="direccion" type="text" inputmode="decimal" placeholder="270 = oeste" autocomplete="off">
+        </label>
+        <p id="origen-direccion" class="origen" hidden></p>
+      </div>
+    </section>
+
+    <button id="predecir" type="button" class="principal">Predecir el atardecer</button>
+    <p id="estado" class="estado" role="status" hidden></p>
+
+    <section id="resultado" aria-live="polite" hidden></section>
+
+    <section class="tarjeta" aria-labelledby="t-historial">
+      <h2 id="t-historial">Historial</h2>
+      <div id="historial"></div>
+    </section>
+
+    <footer>
+      <p>La foto no sale de tu dispositivo. El pronóstico viene de Open-Meteo. Es una estimación con probabilidades, no una certeza.</p>
+    </footer>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
