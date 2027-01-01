@@ -130,6 +130,138 @@ export function categoriaDe(puntaje, P = PESOS) {
   return elegida;
 }
 
+const percentil = (ordenados, q) => {
+  if (ordenados.length === 0) return null;
+  const pos = (ordenados.length - 1) * q;
+  const i = Math.floor(pos);
+  const j = Math.min(ordenados.length - 1, i + 1);
+  return ordenados[i] + (ordenados[j] - ordenados[i]) * (pos - i);
+};
+
+/**
+ * Reparto de probabilidad del puntaje. Sin futuros es una campana alrededor
+ * del puntaje; con ellos, la campana se mezcla con lo que dicen los futuros.
+ * Devuelve { probabilidades, rango: [p10, p90] }.
+ */
+export function distribucion(puntaje, sigma, puntajesFuturos = null, P = PESOS) {
+  const C = P.conjunto;
+  const hay = Array.isArray(puntajesFuturos) && puntajesFuturos.length >= C.minimoMiembros;
+  const w = hay ? C.pesoConjunto : 0;
+  const acum = (x) => {
+    let a = (1 - w) * acumulada(x, puntaje, sigma);
+    if (hay) {
+      let s = 0;
+      for (const m of puntajesFuturos) s += acumulada(x, m, C.sigmaMiembro);
+      a += (w * s) / puntajesFuturos.length;
+    }
+    return a;
+  };
+  const cats = P.categorias;
+  const reparto = {};
+  for (let i = 0; i < cats.length; i++) {
+    const abajo = i === 0 ? 0 : acum(cats[i].desde);
+    const arriba = i === cats.length - 1 ? 1 : acum(cats[i + 1].desde);
+    reparto[cats[i].id] = Math.max(0, arriba - abajo);
+  }
+  const cuantil = (q) => {
+    for (let x = 0; x <= 100; x++) if (acum(x) >= q) return x;
+    return 100;
+  };
+  return { probabilidades: reparto, rango: [cuantil(0.1), cuantil(0.9)] };
+}
+
+/**
+ * Resume los futuros del conjunto: cuánto puntúa cada uno, cuántos dejan el
+ * horizonte abierto, cuántos traen lluvia, y tres escenarios (malo, probable,
+ * bueno), cada uno representado por un futuro real del grupo.
+ * `base` son los datos del lugar que el conjunto no trae (humedad, visibilidad...).
+ */
+export function resumirConjunto(miembros, base, aire, P = PESOS) {
+  const C = P.conjunto;
+  if (!Array.isArray(miembros) || miembros.length < C.minimoMiembros) return null;
+  const lista = miembros
+    .map((m) => {
+      const local = { ...base, ...m.local };
+      const pron = puntuarPronostico(local, m.horizonte, aire, P);
+      return { local, horizonte: m.horizonte, pron, puntaje: pron.puntaje };
+    })
+    .sort((a, b) => a.puntaje - b.puntaje);
+  const n = lista.length;
+  const puntajes = lista.map((m) => m.puntaje);
+
+  const porCategoria = Object.fromEntries(P.categorias.map((c) => [c.id, 0]));
+  let horizonteAbierto = 0;
+  let conHorizonte = 0;
+  let lluvia = 0;
+  for (const m of lista) {
+    porCategoria[categoriaDe(m.puntaje, P).id]++;
+    if (m.pron.partes.despeje !== null) {
+      conHorizonte++;
+      if (m.pron.partes.despeje >= C.horizonteAbiertoDesde) horizonteAbierto++;
+    }
+    if (m.pron.medidas.lluviaAhora >= C.lluviaDesdeMm) lluvia++;
+  }
+
+  const capa = (nombre) => {
+    const v = lista.map((m) => m.local[nombre]).sort((a, b) => a - b);
+    return { p10: percentil(v, 0.1), p50: percentil(v, 0.5), p90: percentil(v, 0.9) };
+  };
+
+  const nMalo = Math.max(1, Math.round(n * C.grupoMalo));
+  const nBueno = Math.max(1, Math.round(n * C.grupoBueno));
+  const grupo = (id, nombre, desde, hasta) => {
+    const g = lista.slice(desde, hasta);
+    const medio = g[Math.floor((g.length - 1) / 2)];
+    return {
+      id,
+      nombre,
+      cuantos: g.length,
+      de: n,
+      puntaje: Math.round(medio.puntaje),
+      categoria: categoriaDe(medio.puntaje, P),
+      local: medio.local,
+      horizonte: medio.horizonte,
+      partes: medio.pron.partes,
+      medidas: medio.pron.medidas,
+    };
+  };
+
+  return {
+    n,
+    puntajes,
+    miembros: lista.map((m) => ({ puntaje: m.puntaje, local: m.local, horizonte: m.horizonte, partes: m.pron.partes })),
+    p10: percentil(puntajes, 0.1),
+    p50: percentil(puntajes, 0.5),
+    p90: percentil(puntajes, 0.9),
+    porCategoria,
+    horizonteAbierto,
+    conHorizonte,
+    lluvia,
+    nubes: { bajas: capa('bajas'), medias: capa('medias'), altas: capa('altas') },
+    escenarios: [
+      grupo('probable', 'Lo más probable', nMalo, n - nBueno),
+      grupo('bueno', 'Si sale bien', n - nBueno, n),
+      grupo('malo', 'Si sale mal', 0, nMalo),
+    ],
+  };
+}
+
+/** El mismo atardecer según cada modelo. Devuelve { lista, min, max, acuerdo } o null. */
+export function compararModelos(modelos, base, aire, P = PESOS) {
+  if (!Array.isArray(modelos) || modelos.length < 2) return null;
+  const lista = modelos.map((m) => {
+    const local = { ...base, ...m.local };
+    const pron = puntuarPronostico(local, m.horizonte, aire, P);
+    return { id: m.id, nombre: m.nombre, puntaje: Math.round(pron.puntaje), local, horizonte: m.horizonte, partes: pron.partes };
+  });
+  const valores = lista.map((m) => m.puntaje);
+  const min = Math.min(...valores);
+  const max = Math.max(...valores);
+  const M = P.modelos;
+  const grado = limitar((max - min - M.coincidenHasta) / (M.noCoincidenDesde - M.coincidenHasta));
+  return { lista, min, max, grado, acuerdo: grado === 0 ? 'coinciden' : grado >= 1 ? 'no coinciden' : 'coinciden a medias' };
+}
+
 function factores(pron, entrada, P) {
   const { partes, medidas } = pron;
   const lista = [];
@@ -228,12 +360,31 @@ function factores(pron, entrada, P) {
  *   horasHastaAtardecer: horas desde ahora (negativo si ya pasó),
  *   camaraHaciaElSol: true | false | null,
  *   nubesEnFoto: { bajas, medias, altas } que daba el pronóstico a la hora de la foto | null,
+ *   conjunto: [{ local, horizonte }] futuros del pronóstico por conjunto | null,
+ *   modelos: [{ id, nombre, local, horizonte }] | null,
+ *   satelite: { visto, pronosticado (fracciones de cielo), horasAntes } | null,
  * }
  */
 export function predecir(entrada, P = PESOS) {
   const pron = puntuarPronostico(entrada.local, entrada.horizonte, entrada.aire, P);
   const notas = [];
   const C = P.confianza;
+
+  // Consenso: el pronóstico de mayor detalle, los 51 futuros y los otros modelos.
+  const conjunto = resumirConjunto(entrada.conjunto, entrada.local, entrada.aire, P);
+  const modelos = compararModelos(entrada.modelos, entrada.local, entrada.aire, P);
+  let suma = P.consenso.principal * pron.puntaje;
+  let pesoTotal = P.consenso.principal;
+  if (conjunto) {
+    suma += P.consenso.conjunto * conjunto.p50;
+    pesoTotal += P.consenso.conjunto;
+  }
+  if (modelos) {
+    const valores = modelos.lista.map((m) => m.puntaje).sort((a, b) => a - b);
+    suma += P.consenso.modelos * percentil(valores, 0.5);
+    pesoTotal += P.consenso.modelos;
+  }
+  const consenso = suma / pesoTotal;
 
   // Foto: cuánto pesa y qué dice.
   let pesoFoto = 0;
@@ -251,7 +402,7 @@ export function predecir(entrada, P = PESOS) {
   }
 
   const puntaje = limitar(
-    puntajeFoto === null ? pron.puntaje : (1 - pesoFoto) * pron.puntaje + pesoFoto * puntajeFoto,
+    puntajeFoto === null ? consenso : (1 - pesoFoto) * consenso + pesoFoto * puntajeFoto,
     0,
     100,
   );
@@ -272,7 +423,7 @@ export function predecir(entrada, P = PESOS) {
     // Dos formas de no coincidir: el puntaje que daría cada fuente, y la
     // cantidad de nubes que el pronóstico esperaba a la hora de la foto
     // frente a la que se ve en ella.
-    const diferencia = Math.abs(pron.puntaje - puntajeFoto);
+    const diferencia = Math.abs(consenso - puntajeFoto);
     const gradoPuntaje = limitar((diferencia - C.fotoDeAcuerdoHasta) / (C.fotoEnContraDesde - C.fotoDeAcuerdoHasta));
     let gradoNubes = 0;
     let nubesPron = null;
@@ -293,13 +444,52 @@ export function predecir(entrada, P = PESOS) {
         );
       } else if (gradoPuntaje >= 1) {
         notas.push(
-          puntajeFoto > pron.puntaje
+          puntajeFoto > consenso
             ? 'La foto se ve mejor de lo que dice el pronóstico: no coinciden, así que baja la confianza.'
             : 'La foto se ve peor de lo que dice el pronóstico: no coinciden, así que baja la confianza.',
         );
       }
     }
   }
+
+  // Los 51 futuros: cuánto se parecen entre sí.
+  if (conjunto) {
+    confianza += interp(P.conjunto.curvaAmplitud, conjunto.p90 - conjunto.p10);
+    if (conjunto.p90 - conjunto.p10 >= 45) {
+      notas.push(
+        `Los ${conjunto.n} pronósticos paralelos no se ponen de acuerdo (de ${Math.round(conjunto.p10)} a ${Math.round(conjunto.p90)} puntos): el cielo de esa tarde todavía puede salir de varias formas.`,
+      );
+    }
+    // El pronóstico principal frente a la mitad de los futuros.
+    const lejos = pron.puntaje - conjunto.p50;
+    if (Math.abs(lejos) >= 20) {
+      confianza -= 0.1;
+      notas.push(
+        `El pronóstico de mayor detalle daría ${Math.round(pron.puntaje)} puntos, pero la mitad de los ${conjunto.n} paralelos queda ${lejos > 0 ? 'por debajo' : 'por encima'} de ${Math.round(conjunto.p50)}: el número final los promedia y por eso sale más ${lejos > 0 ? 'bajo' : 'alto'}.`,
+      );
+    }
+  }
+
+  // Varios modelos distintos.
+  if (modelos && modelos.grado > 0) confianza -= P.modelos.castigo * modelos.grado;
+
+  // Lo que se ve ahora desde el satélite frente a lo que el pronóstico daba para ahora.
+  const sat = entrada.satelite;
+  if (sat && esNumero(sat.visto) && esNumero(sat.pronosticado) && esNumero(sat.horasAntes) &&
+      sat.horasAntes >= 0 && sat.horasAntes <= P.satelite.horasMaximas) {
+    const S = P.satelite;
+    const grado = limitar((Math.abs(sat.visto - sat.pronosticado) - S.deAcuerdoHasta) / (S.enContraDesde - S.deAcuerdoHasta));
+    if (grado === 0) confianza += S.premio;
+    else {
+      confianza -= S.castigo * grado;
+      if (grado >= 1) {
+        notas.push(
+          `El satélite ve ahora ${pct(sat.visto)} de nubes gruesas en la zona y el pronóstico esperaba ${pct(sat.pronosticado)}: va ${sat.visto > sat.pronosticado ? 'más nublado' : 'más despejado'} de lo previsto.`,
+        );
+      }
+    }
+  }
+
   confianza = limitar(confianza, C.minima, C.maxima);
   let nivel = C.niveles[0];
   for (const n of C.niveles) if (confianza >= n.desde) nivel = n;
@@ -307,12 +497,21 @@ export function predecir(entrada, P = PESOS) {
   const sigma = C.sigmaMaxima - C.sigmaPorConfianza * confianza;
   const { aFavor, enContra } = factores(pron, entrada, P);
 
+  // El centro lo pone el número principal; los futuros aportan la forma del
+  // reparto: qué tan abierto está y hacia qué lado se alarga.
+  const futuros = conjunto ? conjunto.puntajes.map((x) => limitar(x - conjunto.p50 + puntaje, 0, 100)) : null;
+  const reparto = distribucion(puntaje, sigma, futuros, P);
+
   return {
     puntaje: Math.round(puntaje),
     categoria: categoriaDe(puntaje, P),
-    probabilidades: probabilidades(puntaje, sigma, P),
+    probabilidades: reparto.probabilidades,
+    rango: reparto.rango,
+    conjunto,
+    modelos,
     confianza: { valor: confianza, nivel },
     puntajePronostico: Math.round(pron.puntaje),
+    puntajeConsenso: Math.round(consenso),
     puntajeFoto: puntajeFoto === null ? null : Math.round(puntajeFoto),
     pesoFoto,
     partes: pron.partes,

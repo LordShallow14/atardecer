@@ -88,4 +88,40 @@ export const PESOS = {
     sigmaMaxima: 26,
     sigmaPorConfianza: 18,
   },
+
+  // El número principal es un consenso: el pronóstico de mayor detalle, la
+  // mitad de los 51 futuros y la mitad de los otros modelos. Si falta alguno,
+  // los demás se reparten su parte.
+  consenso: { principal: 0.4, conjunto: 0.35, modelos: 0.25 },
+
+  // Pronóstico por conjunto: 51 futuros posibles del mismo atardecer.
+  conjunto: {
+    minimoMiembros: 10,
+    // Las probabilidades mezclan el reparto de los futuros con una campana
+    // alrededor del puntaje principal. Esto es lo que pesan los futuros.
+    pesoConjunto: 0.65,
+    // Error propio de la fórmula (en puntos) alrededor de cada futuro.
+    sigmaMiembro: 10,
+    horizonteAbiertoDesde: 0.6, // despeje a partir del cual el horizonte cuenta como abierto
+    lluviaDesdeMm: 0.2,
+    // Distancia en puntos entre el futuro malo (P10) y el bueno (P90) -> ajuste de confianza.
+    curvaAmplitud: [[10, 0.1], [25, 0], [45, -0.1], [65, -0.2]],
+    // Fracción de futuros que forma el escenario malo y el bueno.
+    grupoMalo: 0.2,
+    grupoBueno: 0.2,
+  },
+
+  // Varios modelos distintos para el mismo atardecer.
+  modelos: { coincidenHasta: 15, noCoincidenDesde: 35, castigo: 0.1 },
+
+  // Contraste con la imagen de satélite más reciente.
+  satelite: {
+    horasMaximas: 6, // más lejos del atardecer no dice nada
+    deAcuerdoHasta: 0.2, // diferencia de fracción de cielo cubierto
+    enContraDesde: 0.45,
+    premio: 0.05,
+    castigo: 0.15,
+    // Cuánto se ve desde arriba cada capa en la imagen (las altas finas casi no se ven).
+    opacidad: { bajas: 1, medias: 0.85, altas: 0.5 },
+  },
 };

@@ -8,6 +8,8 @@ const CLARA = 2; // nube blanca o iluminada
 const GRIS = 3; // nube gris, gruesa
 const CALIDO = 4; // cielo o nube ya con color de atardecer
 
+import { medirColor } from './archivo.js';
+
 const limitar = (x, min = 0, max = 1) => Math.min(max, Math.max(min, x));
 const redondear = (x) => Math.round(x * 100) / 100;
 
@@ -149,8 +151,11 @@ export function describirAnalisis(a) {
   return `${texto.charAt(0).toUpperCase()}${texto.slice(1)}.`;
 }
 
-/** Carga un archivo de imagen en el navegador, lo reduce y lo analiza. */
-export async function analizarImagen(archivo) {
+/**
+ * Carga un archivo de imagen en el navegador, lo reduce y lo analiza.
+ * Devuelve { analisis, color (0 a 100, cuánto color de atardecer tiene), miniatura }.
+ */
+export async function analizarImagen(archivo, { anchoMiniatura = 96 } = {}) {
   const url = URL.createObjectURL(archivo);
   try {
     const img = new Image();
@@ -165,15 +170,17 @@ export async function analizarImagen(archivo) {
     lienzo.height = alto;
     const ctx = lienzo.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0, ancho, alto);
-    const analisis = analizarPixeles(ctx.getImageData(0, 0, ancho, alto).data, ancho, alto);
+    const pixeles = ctx.getImageData(0, 0, ancho, alto).data;
+    const analisis = analizarPixeles(pixeles, ancho, alto);
+    const color = medirColor(pixeles, ancho, alto);
 
     // Miniatura pequeña para el historial.
     const mini = document.createElement('canvas');
-    mini.width = 96;
-    mini.height = Math.max(8, Math.round((alto * 96) / ancho));
+    mini.width = anchoMiniatura;
+    mini.height = Math.max(8, Math.round((alto * anchoMiniatura) / ancho));
     mini.getContext('2d').drawImage(lienzo, 0, 0, mini.width, mini.height);
 
-    return { analisis, miniatura: mini.toDataURL('image/jpeg', 0.7) };
+    return { analisis, color, miniatura: mini.toDataURL('image/jpeg', 0.7) };
   } finally {
     URL.revokeObjectURL(url);
   }

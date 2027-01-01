@@ -1,24 +1,35 @@
-// Interfaz: une la foto, el lugar, el pronóstico y el puntaje.
+// Interfaz: une la foto, el lugar, el pronóstico, el satélite y el puntaje.
 
-import { posicionSol, proximoAtardecer, momentosDelAtardecer, nombreRumbo, diferenciaAngular } from './sol.js';
-import { pedirClima, buscarLugar } from './clima.js';
-import { predecir } from './puntaje.js';
+import { posicionSol, proximoAtardecer, momentosDelAtardecer, nombreRumbo, diferenciaAngular, destino } from './sol.js';
+import { pedirClima, pedirConjunto, pedirModelos, buscarLugar } from './clima.js';
+import { predecir, puntuarPronostico, categoriaDe } from './puntaje.js';
 import { PESOS } from './pesos.js';
 import { leerExif } from './exif.js';
 import { analizarImagen, describirAnalisis } from './foto.js';
+import { pintarCielo, escenaDe } from './cielo.js';
+import { cargarSatelite, leerSatelite, VISTA } from './satelite.js';
+import { graficoNubes, activarGrafico, describirEvolucion, CAPAS } from './grafico.js';
+import * as brujula from './brujula.js';
 import * as historial from './historial.js';
+import * as archivo from './archivo.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (t) =>
   String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const CLAVE_LUGAR = 'atardecer.lugar.v1';
+const NOMBRES = Object.fromEntries(PESOS.categorias.map((c) => [c.id, c.nombre]));
+const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const estado = {
-  foto: null, // { analisis, miniatura }
+  foto: null, // { analisis, color, miniatura }
   instante: null, // momento de la foto (Date)
   lugar: null, // nombre del lugar, si se conoce
   lugarDeFoto: false, // la ubicación actual salió de los metadatos de una foto
   lista: historial.cargar(),
+  archivo: archivo.cargar(),
+  ultimo: null, // último resultado pintado
+  escenario: 0,
+  brujula: { apagar: null, rumbo: null, precision: null, error: null },
 };
 
 // ---------- Utilidades ----------
@@ -41,6 +52,7 @@ const formato = (opciones, zona) => {
   }
 };
 const hora = (fecha, zona) => formato({ hour: 'numeric', minute: '2-digit' }, zona).format(fecha);
+const horaSola = (fecha, zona) => formato({ hour: 'numeric' }, zona).format(fecha).replace(/\s/g, ' ');
 const diaClave = (fecha, zona) => {
   const partes = formato({ year: 'numeric', month: '2-digit', day: '2-digit' }, zona).formatToParts(fecha);
   const v = (tipo) => partes.find((p) => p.type === tipo).value;
@@ -62,14 +74,17 @@ function duracion(ms) {
   return min % 60 === 0 ? `${h} h` : `${h} h ${min % 60} min`;
 }
 
+const numero = (x, decimales = 0) => (typeof x === 'number' && Number.isFinite(x) ? x.toFixed(decimales) : 'sin dato');
+const pct = (fraccion) => (typeof fraccion === 'number' ? `${Math.round(fraccion * 100)} %` : 'sin dato');
+
 function origen(id, texto) {
   const el = $(id);
   el.textContent = texto || '';
   el.hidden = !texto;
 }
 
-function avisar(texto, esError = false) {
-  const el = $('estado');
+function avisar(texto, esError = false, id = 'estado') {
+  const el = $(id);
   el.textContent = texto || '';
   el.hidden = !texto;
   el.classList.toggle('error', Boolean(texto) && esError);
@@ -81,18 +96,25 @@ function ponerLugar(lat, lon, de, nombre = null) {
   estado.lugar = nombre;
   estado.lugarDeFoto = false;
   origen('origen-lugar', nombre ? `${nombre} · ${de}` : `Ubicación ${de}`);
+  pintarArchivo();
+}
+
+function lugarEscrito() {
+  const lat = leerNumero($('lat').value);
+  const lon = leerNumero($('lon').value);
+  return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
 }
 
 // ---------- Foto ----------
 
-async function alElegirFoto(archivo) {
-  if (!archivo) return;
+async function alElegirFoto(fichero) {
+  if (!fichero) return;
   avisar('');
   const ahora = new Date();
 
   let resultado;
   try {
-    resultado = await analizarImagen(archivo);
+    resultado = await analizarImagen(fichero);
   } catch {
     quitarFoto();
     avisar('No pude abrir esa imagen. Prueba con una foto JPG o PNG.', true);
@@ -102,7 +124,7 @@ async function alElegirFoto(archivo) {
 
   const vista = $('vista');
   if (vista.src) URL.revokeObjectURL(vista.src);
-  vista.src = URL.createObjectURL(archivo);
+  vista.src = URL.createObjectURL(fichero);
   vista.hidden = false;
   $('zona-texto').hidden = true;
   document.querySelector('.zona-foto').classList.add('con-foto');
@@ -116,7 +138,7 @@ async function alElegirFoto(archivo) {
   // Metadatos de la foto.
   let exif = null;
   try {
-    exif = leerExif(await archivo.arrayBuffer());
+    exif = leerExif(await fichero.arrayBuffer());
   } catch {
     exif = null;
   }
@@ -131,7 +153,7 @@ async function alElegirFoto(archivo) {
       $('lon').value = '';
       estado.lugarDeFoto = false;
     }
-    if (Number.isNaN(leerNumero($('lat').value))) {
+    if (!lugarEscrito()) {
       origen('origen-lugar', 'La foto no trae ubicación: usa tu ubicación o busca el lugar.');
     }
   }
@@ -155,7 +177,12 @@ async function alElegirFoto(archivo) {
     origen('origen-direccion', `Dirección leída de la foto: ${nombreRumbo(exif.direccion).nombre}.`);
   } else {
     $('direccion').value = '';
-    origen('origen-direccion', 'La foto no trae dirección. Si la sabes, escríbela (270 = oeste).');
+    origen(
+      'origen-direccion',
+      brujula.hayBrujula()
+        ? 'La foto no trae dirección. Apunta el celular hacia donde la tomaste y léela con la brújula.'
+        : 'La foto no trae dirección. Si la sabes, escríbela (270 = oeste).',
+    );
   }
 }
 
@@ -230,15 +257,121 @@ async function alBuscar(evento) {
   }
 }
 
+// ---------- Brújula ----------
+
+async function encenderBrujula() {
+  const b = estado.brujula;
+  b.error = null;
+  try {
+    b.apagar = await brujula.encender(({ rumbo, precision }) => {
+      b.rumbo = rumbo;
+      b.precision = precision;
+      pintarBrujula();
+    });
+  } catch (e) {
+    b.apagar = null;
+    b.error =
+      e.codigo === 'sin_permiso'
+        ? 'No diste permiso para la brújula. Puedes escribir la dirección a mano.'
+        : 'La brújula de este aparato no respondió. Puedes escribir la dirección a mano.';
+  }
+  pintarBrujula();
+}
+
+function apagarBrujula() {
+  const b = estado.brujula;
+  if (b.apagar) b.apagar();
+  b.apagar = null;
+  b.rumbo = null;
+  pintarBrujula();
+}
+
+// Botón del resultado: enciende o apaga la guía hacia el atardecer.
+function alTocarBrujulaGuia() {
+  if (estado.brujula.apagar) apagarBrujula();
+  else encenderBrujula();
+}
+
+// Botón del formulario: enciende y, ya encendida, fija la dirección de la foto.
+async function alTocarBrujulaFoto() {
+  const b = estado.brujula;
+  if (!b.apagar) {
+    await encenderBrujula();
+    return;
+  }
+  if (b.rumbo === null) return;
+  $('direccion').value = String(Math.round(b.rumbo));
+  origen('origen-direccion', `Dirección tomada de la brújula: ${nombreRumbo(b.rumbo).nombre}.`);
+}
+
+function pintarBrujula() {
+  const b = estado.brujula;
+  const viva = Boolean(b.apagar) && b.rumbo !== null;
+  const lectura = viva ? `Apuntas al ${nombreRumbo(b.rumbo).nombre} (${Math.round(b.rumbo)}°).` : '';
+
+  // Formulario.
+  const boton = $('leer-brujula');
+  boton.textContent = viva ? 'Fijar esta dirección' : 'Leer la dirección con la brújula';
+  const texto = $('brujula-form');
+  const mensaje = b.error || (viva ? `${lectura} Apunta hacia donde tomaste la foto y toca «Fijar esta dirección».` : '');
+  texto.textContent = mensaje;
+  texto.hidden = !mensaje;
+
+  // Resultado.
+  const r = estado.ultimo;
+  const rosa = $('dial-rosa');
+  if (!r || !rosa) return;
+  rosa.setAttribute('transform', `rotate(${viva ? (-b.rumbo).toFixed(1) : 0} 36 36)`);
+  $('dial-frente').toggleAttribute('hidden', !viva);
+  const guia = $('rumbo-guia');
+  const botonGuia = $('boton-brujula');
+  if (botonGuia) botonGuia.textContent = b.apagar ? 'Apagar la brújula' : 'Guiarme con la brújula del celular';
+  if (!guia) return;
+  if (b.error) {
+    guia.textContent = b.error;
+  } else if (viva) {
+    const g = brujula.giro(b.rumbo, r.azimut);
+    guia.textContent =
+      Math.abs(g) <= 8
+        ? `Ahí: estás apuntando hacia donde se pone el sol. ${lectura}`
+        : `Gira ${Math.round(Math.abs(g))}° a la ${g > 0 ? 'derecha' : 'izquierda'}. ${lectura}`;
+  } else {
+    guia.textContent = 'Por ahí se pone el sol ese día.';
+  }
+  guia.classList.toggle('en-rumbo', viva && Math.abs(brujula.giro(b.rumbo, r.azimut)) <= 8);
+}
+
 // ---------- Predicción ----------
 
+// Qué imagen de satélite sirve: la más reciente si el atardecer es hoy; la de
+// media hora antes si acaba de pasar; ninguna si falta más de un día o si
+// pasó hace rato (el servicio solo guarda las últimas horas).
+function instanteSatelite(atardecer, ahora) {
+  const falta = atardecer - ahora;
+  if (falta > 24 * 3600000 || falta < -3 * 3600000) return undefined;
+  if (falta >= -20 * 60000) return null;
+  return new Date(atardecer.valueOf() - 30 * 60000);
+}
+
+function leerImagen(sat, r) {
+  if (!sat) return null;
+  const horasAntes = sat.hora ? (r.atardecer - sat.hora) / 3600000 : null;
+  return leerSatelite({
+    medir: sat.medir,
+    puntos: [{ km: 0, lat: r.lat, lon: r.lon }, ...r.clima.horizonte],
+    esperado: sat.hora ? r.clima.enInstante(Math.round(sat.hora.valueOf() / 1000)) : null,
+    capasAtardecer: r.clima.local,
+    horasAntes,
+  });
+}
+
 async function predecirAhora() {
-  const lat = leerNumero($('lat').value);
-  const lon = leerNumero($('lon').value);
-  if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) {
+  const sitio = lugarEscrito();
+  if (!sitio) {
     avisar('Falta el lugar: usa tu ubicación, busca una ciudad o escribe latitud y longitud.', true);
     return;
   }
+  const { lat, lon } = sitio;
 
   const ahora = new Date();
   const foto = estado.foto;
@@ -259,12 +392,26 @@ async function predecirAhora() {
 
   const boton = $('predecir');
   boton.disabled = true;
-  avisar('Consultando el pronóstico…');
+  avisar('Consultando el pronóstico, sus 51 variantes y el satélite…');
   try {
-    const clima = await pedirClima({ lat, lon, azimut, atardecer, ahora, instanteFoto: instante });
+    const comunes = { lat, lon, azimut, atardecer, ahora };
+    const cuando = instanteSatelite(atardecer, ahora);
+    const satP = cuando === undefined ? Promise.resolve(null) : cargarSatelite({ lat, lon, azimut, instante: cuando }).catch(() => null);
+    const [clima, conjunto, modelos] = await Promise.all([
+      pedirClima({ ...comunes, instanteFoto: instante }),
+      pedirConjunto(comunes),
+      pedirModelos(comunes),
+    ]);
+
+    const r = { lat, lon, ahora, instante, atardecer, momentos, azimut, clima, foto, lugar: estado.lugar, sat: undefined, lectura: null };
+    r.id = historial.idDe(atardecer.toISOString(), lat, lon);
+    // El satélite tiene unos segundos para llegar; si tarda, se pinta después.
+    r.sat = await Promise.race([satP, espera(6000).then(() => undefined)]);
+    r.lectura = leerImagen(r.sat, r);
+
     const direccion = leerNumero($('direccion').value);
     const fotoUtil = foto && foto.analisis.esCielo ? foto.analisis : null;
-    const prediccion = predecir({
+    r.prediccion = predecir({
       local: clima.local,
       horizonte: clima.horizonte,
       aire: clima.aire,
@@ -273,12 +420,25 @@ async function predecirAhora() {
       horasHastaAtardecer: (atardecer - ahora) / 3600000,
       nubesEnFoto: fotoUtil ? clima.nubesEnFoto : null,
       camaraHaciaElSol: fotoUtil && Number.isFinite(direccion) ? diferenciaAngular(direccion, azimut) <= 75 : null,
+      conjunto,
+      modelos,
+      satelite: r.lectura ? r.lectura.paraPuntaje : null,
     });
+    r.rasgos = archivo.rasgosDe(r.prediccion);
 
-    const r = { lat, lon, ahora, instante, atardecer, momentos, azimut, clima, prediccion, foto, lugar: estado.lugar };
+    estado.ultimo = r;
+    estado.escenario = 0;
     pintarResultado(r);
     recordar(r);
     avisar('');
+    if (r.sat === undefined) {
+      satP.then((sat) => {
+        if (estado.ultimo !== r) return;
+        r.sat = sat;
+        r.lectura = leerImagen(sat, r);
+        pintarSatelite(r);
+      });
+    }
     try {
       localStorage.setItem(CLAVE_LUGAR, JSON.stringify({ lat, lon, lugar: estado.lugar }));
     } catch {
@@ -304,7 +464,271 @@ const VEREDICTOS = {
   espectacular: 'Pinta espectacular: no te lo pierdas.',
 };
 
-const numero = (x, decimales = 0) => (typeof x === 'number' && Number.isFinite(x) ? x.toFixed(decimales) : 'sin dato');
+const FUENTES = {
+  pronostico: 'pronóstico vigente',
+  historico: 'archivo de pronósticos de ese día',
+  reanalisis: 'reconstrucción histórica del tiempo (menos detalle)',
+};
+
+// ----- Escenarios del cielo -----
+
+// Tres cielos posibles, elegidos entre todos los pronósticos que hay para ese
+// atardecer (el de mayor detalle, los paralelos y los otros modelos): el que
+// más se acerca al número principal, uno del lado bueno y uno del lado malo.
+function escenariosDe(r) {
+  if (r.escenarios) return r.escenarios;
+  const p = r.prediccion;
+  const principal = {
+    fuente: 'el pronóstico de mayor detalle',
+    puntaje: p.puntajePronostico,
+    local: r.clima.local,
+    horizonte: r.clima.horizonte,
+    partes: p.partes,
+  };
+  const todos = [principal];
+  if (p.conjunto) {
+    for (const m of p.conjunto.miembros) todos.push({ fuente: `uno de los ${p.conjunto.n} pronósticos paralelos`, ...m });
+  }
+  if (p.modelos) {
+    for (const m of p.modelos.lista) todos.push({ fuente: `el modelo ${m.nombre.toLowerCase()}`, ...m });
+  }
+  const con = (e, extra) => ({ ...e, puntaje: Math.round(e.puntaje), categoria: categoriaDe(e.puntaje), ...extra });
+  if (todos.length < 8) {
+    r.escenarios = [con(principal, { id: 'principal', nombre: 'Según el pronóstico', pie: 'Es el único pronóstico disponible para esa fecha.' })];
+    return r.escenarios;
+  }
+  const masCerca = (meta) => todos.reduce((a, b) => (Math.abs(b.puntaje - meta) < Math.abs(a.puntaje - meta) ? b : a));
+  const cerca = masCerca(p.puntajeConsenso);
+  const bueno = masCerca(p.rango[1]);
+  const malo = masCerca(p.rango[0]);
+  r.escenarios = [
+    con(cerca, { id: 'probable', nombre: 'Lo más probable', pie: `Es ${cerca.fuente}, el que más se acerca al número de arriba.` }),
+    con(bueno, { id: 'bueno', nombre: 'Si sale bien', pie: `Un cielo del lado bueno de lo probable. Es ${bueno.fuente}.` }),
+    con(malo, { id: 'malo', nombre: 'Si sale mal', pie: `Un cielo del lado malo de lo probable. Es ${malo.fuente}.` }),
+  ];
+  return r.escenarios;
+}
+
+function textoHorizonte(despeje) {
+  if (despeje === null || despeje === undefined) return 'horizonte sin dato';
+  if (despeje >= 0.6) return 'horizonte abierto';
+  if (despeje >= 0.35) return 'horizonte a medias';
+  return 'horizonte tapado';
+}
+
+function pintarEscenario() {
+  const r = estado.ultimo;
+  const lienzo = $('cielo');
+  if (!r || !lienzo) return;
+  const lista = escenariosDe(r);
+  const e = lista[Math.min(estado.escenario, lista.length - 1)];
+  pintarCielo(
+    lienzo,
+    escenaDe(e, { vientoAltas: r.clima.vientos.altas, azimut: r.azimut, semilla: Math.floor(r.atardecer.valueOf() / 86400000) % 997 }),
+  );
+  const l = e.local;
+  const lluvia = (l.lluviaAhoraMm ?? 0) >= 0.2 ? ' · con lluvia' : '';
+  $('cielo-pie').textContent =
+    `Sobre ti: bajas ${numero(l.bajas)} %, medias ${numero(l.medias)} %, altas ${numero(l.altas)} % · ${textoHorizonte(e.partes.despeje)}${lluvia}. ` +
+    `Daría unos ${e.puntaje} puntos (${e.categoria.nombre.toLowerCase()}). ${e.pie}`;
+  for (const b of document.querySelectorAll('[data-escenario]')) {
+    b.setAttribute('aria-selected', String(Number(b.dataset.escenario) === estado.escenario));
+  }
+}
+
+// ----- Bloques del resultado -----
+
+function bloqueProbabilidades(p) {
+  const barras = PESOS.categorias
+    .map((c) => {
+      const v = Math.round(p.probabilidades[c.id] * 100);
+      return `<div class="prob" style="--c: var(--${c.id})"><span>${c.nombre}</span><div class="prob-barra"><i style="width:${v}%"></i></div><b>${v} %</b></div>`;
+    })
+    .join('');
+  const c = p.conjunto;
+  if (!c) {
+    return `<h3>Probabilidades</h3><div class="probs">${barras}</div>
+      <p class="tenue">Para esta fecha no hay pronósticos paralelos: el reparto sale solo del puntaje y su margen de error.</p>`;
+  }
+  const hechos = [
+    `<li><b>${c.horizonteAbierto} de ${c.conHorizonte}</b> dejan abierto el horizonte hacia el sol</li>`,
+    `<li><b>${c.lluvia} de ${c.n}</b> traen lluvia a esa hora</li>`,
+    `<li><b>${c.porCategoria.bueno + c.porCategoria.espectacular} de ${c.n}</b> dan un atardecer bueno o mejor</li>`,
+  ].join('');
+  return `<h3>Probabilidades</h3>
+    <p class="tenue">Salen de ${c.n} pronósticos paralelos del modelo europeo para ese mismo atardecer: cada uno es un futuro posible.</p>
+    <div class="probs">${barras}</div>
+    <ul class="hechos">${hechos}</ul>`;
+}
+
+function bloqueNubes(r) {
+  const c = r.prediccion.conjunto;
+  if (!c) return '';
+  const filas = CAPAS.map((capa) => {
+    const f = c.nubes[capa.id];
+    const principal = r.clima.local[capa.id];
+    return `<div class="franja" style="--c:${capa.color}" title="${capa.nombre}: entre ${Math.round(f.p10)} % y ${Math.round(f.p90)} %; pronóstico de mayor detalle ${Math.round(principal)} %">
+      <span>${capa.nombre}</span>
+      <div class="franja-pista"><i style="left:${f.p10.toFixed(1)}%;width:${Math.max(1.5, f.p90 - f.p10).toFixed(1)}%"></i><b style="left:${principal.toFixed(1)}%"></b></div>
+      <em>${Math.round(f.p10)}–${Math.round(f.p90)} %</em>
+    </div>`;
+  }).join('');
+  return `<h3>Qué tan nublado estará</h3>
+    <p class="tenue">Sobre ti, a la hora del atardecer. La franja es donde caen 8 de cada 10 pronósticos paralelos; la raya clara, el pronóstico de mayor detalle.</p>
+    <div class="franjas">${filas}</div>`;
+}
+
+function bloqueModelos(p) {
+  const m = p.modelos;
+  if (!m) return '';
+  const lista = m.lista.map((x) => `${esc(x.nombre)} ${x.puntaje}`).join(' · ');
+  const frase = {
+    coinciden: 'Los modelos coinciden.',
+    'coinciden a medias': 'Los modelos coinciden a medias.',
+    'no coinciden': 'Los modelos no coinciden: es una tarde difícil de prever.',
+  }[m.acuerdo];
+  return `<p class="nota"><b>${m.lista.length} modelos distintos, de ${m.min} a ${m.max} puntos.</b> ${frase}<br><span class="tenue">${lista}</span></p>`;
+}
+
+function bloqueEvolucion(r) {
+  const { clima, atardecer, ahora, instante } = r;
+  const zona = clima.zona;
+  const serie = clima.serie;
+  if (!serie || serie.length < 3) return '';
+  const unix = (f) => Math.round(f.valueOf() / 1000);
+  const marcas = [{ t: unix(atardecer), texto: 'atardecer', fila: 0, fuerte: true }];
+  const futuro = atardecer > ahora;
+  if (instante && Math.abs(instante - ahora) > 20 * 60000) marcas.push({ t: unix(instante), texto: 'foto', fila: 1 });
+  else if (futuro) marcas.push({ t: unix(ahora), texto: 'ahora', fila: 1 });
+  const seisAntes = new Date(atardecer.valueOf() - 6 * 3600000);
+  const partida = instante && instante < atardecer.valueOf() - 30 * 60000 ? instante : futuro ? ahora : seisAntes;
+  const frases = describirEvolucion({
+    serie,
+    desde: unix(partida),
+    hasta: unix(atardecer),
+    vientos: clima.vientos,
+    azimut: r.azimut,
+    horas: Math.max(0, (atardecer - ahora) / 3600000),
+  });
+  const grafico = graficoNubes(serie, {
+    marcas,
+    horaCorta: (t) => horaSola(new Date(t * 1000), zona),
+    horaLarga: (t) => hora(new Date(t * 1000), zona),
+  });
+  return `<h3>Cómo cambian las nubes durante el día</h3>
+    ${frases.length ? `<ul class="factores notas">${frases.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
+    <div id="evolucion">${grafico}</div>`;
+}
+
+function bloqueParecidos(r) {
+  const fuente = [
+    ...estado.archivo,
+    ...estado.lista.filter((e) => e.rasgos && e.real).map((e) => ({ ...e, miniatura: e.miniatura, deHistorial: true })),
+  ];
+  let cuerpo;
+  if (fuente.length === 0) {
+    cuerpo = '<p class="tenue">Todavía no hay atardeceres reales guardados. Importa fotos de atardeceres pasados (más abajo) y aquí verás los días que tenían un cielo parecido a este, con su foto.</p>';
+  } else {
+    const dias = archivo.parecidos(fuente, r.rasgos, { excluir: r.id });
+    if (dias.length === 0) {
+      cuerpo = `<p class="tenue">Ninguno de los ${fuente.length} atardeceres de tu archivo tenía un cielo parecido a este.</p>`;
+    } else {
+      const reparto = archivo.repartoDe(dias);
+      const resumen = archivo.ORDEN.filter((id) => reparto[id] > 0)
+        .map((id) => `${reparto[id]} ${NOMBRES[id].toLowerCase()}`)
+        .join(', ');
+      const fichas = dias
+        .map((d) => {
+          const fecha = new Date(d.atardecer);
+          return `<li>${d.miniatura ? `<img src="${esc(d.miniatura)}" alt="">` : '<div class="sin-foto"></div>'}
+            <b>${NOMBRES[d.resultado]}</b><span>${esc(diaTexto(fecha, d.zona))}</span></li>`;
+        })
+        .join('');
+      cuerpo = `<p class="nota">Con un cielo parecido, en tu archivo salió: ${esc(resumen)}.</p><ul class="parecidos">${fichas}</ul>
+        <p class="tenue">Son pocos casos y uno suele fotografiar los atardeceres bonitos: es una referencia, no una estadística.</p>`;
+    }
+  }
+  return `<h3>Días parecidos de tu archivo</h3>${cuerpo}`;
+}
+
+function pintarSatelite(r) {
+  const caja = $('sat');
+  if (!caja) return;
+  const sat = r.sat;
+  if (sat === undefined) {
+    caja.innerHTML = '<p class="tenue">Cargando la imagen de satélite…</p>';
+    return;
+  }
+  if (!sat) {
+    caja.innerHTML = '<p class="tenue">No hay imagen de satélite disponible para este lugar y esta hora.</p>';
+    return;
+  }
+  const zona = r.clima.zona;
+  const v = sat.vista;
+  const aqui = v.aPixel(r.lat, r.lon);
+  const radio = 25 / v.kmPorPx;
+  const puntos = r.clima.horizonte.map((h) => ({ km: h.km, ...v.aPixel(h.lat, h.lon) }));
+  const fin = puntos[puntos.length - 1] || aqui;
+  const escala = 100 / v.kmPorPx;
+  const lec = r.lectura;
+  const futuro = r.atardecer > r.ahora;
+
+  let flecha = '';
+  if (futuro && lec && lec.llegara) {
+    const o = destino(r.lat, r.lon, lec.llegara.viento.desde, lec.llegara.km);
+    const po = v.aPixel(o.lat, o.lon);
+    flecha = `<line class="s-viento" x1="${po.x.toFixed(1)}" y1="${po.y.toFixed(1)}" x2="${aqui.x.toFixed(1)}" y2="${aqui.y.toFixed(1)}" marker-end="url(#punta)"/>`;
+  }
+
+  const svg = `<svg class="s-capa" viewBox="0 0 ${VISTA.ancho} ${VISTA.alto}" aria-hidden="true">
+      <defs><marker id="punta" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#7fd6ff"/></marker></defs>
+      <line class="s-corredor" x1="${aqui.x.toFixed(1)}" y1="${aqui.y.toFixed(1)}" x2="${fin.x.toFixed(1)}" y2="${fin.y.toFixed(1)}"/>
+      ${puntos.map((p) => `<circle class="s-zona" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${radio.toFixed(1)}"/>`).join('')}
+      <circle class="s-zona" cx="${aqui.x.toFixed(1)}" cy="${aqui.y.toFixed(1)}" r="${radio.toFixed(1)}"/>
+      ${flecha}
+      <circle class="s-aqui" cx="${aqui.x.toFixed(1)}" cy="${aqui.y.toFixed(1)}" r="3.5"/>
+      <text class="s-texto" x="${(aqui.x + 7).toFixed(1)}" y="${(aqui.y - 7).toFixed(1)}">tú</text>
+      <text class="s-texto" x="${fin.x.toFixed(1)}" y="${(fin.y - radio - 4).toFixed(1)}" text-anchor="middle">hacia el sol</text>
+      <line class="s-escala" x1="10" y1="${VISTA.alto - 10}" x2="${(10 + escala).toFixed(1)}" y2="${VISTA.alto - 10}"/>
+      <text class="s-texto" x="10" y="${VISTA.alto - 15}">100 km</text>
+      <text class="s-texto" x="${VISTA.ancho - 10}" y="16" text-anchor="end">N ↑</text>
+    </svg>`;
+
+  const lineas = [];
+  if (sat.hora) {
+    const hace = r.ahora - sat.hora;
+    lineas.push(
+      futuro || hace < 3 * 3600000
+        ? `Imagen de ${sat.satelite} de las ${hora(sat.hora, zona)} (hace ${duracion(Math.max(0, hace))}).`
+        : `Así se veía desde ${sat.satelite} a las ${hora(sat.hora, zona)} de ese día, poco antes del atardecer.`,
+    );
+  } else {
+    lineas.push(`Imagen más reciente de ${sat.satelite}.`);
+  }
+  if (lec && lec.ahora.local !== null && lec.ahora.horizonte !== null) {
+    let frase = `Nubes gruesas en la imagen: ${pct(lec.ahora.local)} sobre ti y ${pct(lec.ahora.horizonte)} hacia el sol.`;
+    if (lec.paraPuntaje) {
+      const dif = lec.paraPuntaje.visto - lec.paraPuntaje.pronosticado;
+      frase += ` El pronóstico esperaba para esa hora ${pct(lec.esperado.local)} y ${pct(lec.esperado.horizonte)}: `;
+      frase += Math.abs(dif) <= PESOS.satelite.deAcuerdoHasta ? 'coincide.' : dif > 0 ? 'está más nublado de lo previsto.' : 'está más despejado de lo previsto.';
+    }
+    lineas.push(frase);
+  }
+  if (futuro && lec && lec.llegara) {
+    const ll = lec.llegara;
+    lineas.push(
+      `Si esas nubes solo se movieran con el viento de las nubes ${ll.capa} (del ${nombreRumbo(ll.viento.desde).nombre}, ${Math.round(ll.viento.kmh)} km/h), al atardecer habría ${pct(ll.local)} sobre ti y ${pct(ll.horizonte)} hacia el sol. La flecha azul marca de dónde vienen. Es una pista: las nubes también crecen y se deshacen en el sitio.`,
+    );
+  }
+
+  caja.innerHTML = `<div class="s-marco"></div>${lineas.map((t) => `<p class="nota">${esc(t)}</p>`).join('')}
+    <p class="tenue">Los círculos son las zonas que se miden: tú y cuatro puntos hasta 300 km hacia donde se pone el sol. Las nubes altas y finas casi no se ven desde arriba, así que esta medida cuenta sobre todo las gruesas.</p>`;
+  const marco = caja.querySelector('.s-marco');
+  sat.lienzo.setAttribute('role', 'img');
+  sat.lienzo.setAttribute('aria-label', 'Imagen de satélite de la zona hacia donde se pone el sol');
+  marco.append(sat.lienzo);
+  marco.insertAdjacentHTML('beforeend', svg);
+}
 
 function pintarResultado(r) {
   const { prediccion: p, clima, momentos, atardecer, ahora } = r;
@@ -326,15 +750,16 @@ function pintarResultado(r) {
   const largoArco = Math.PI * 90;
   const lleno = (largoArco * p.puntaje) / 100;
 
-  const probs = PESOS.categorias
-    .map((c) => {
-      const v = Math.round(p.probabilidades[c.id] * 100);
-      return `<div class="prob" style="--c: var(--${c.id})"><span>${c.nombre}</span><div class="prob-barra"><i style="width:${v}%"></i></div><b>${v} %</b></div>`;
-    })
-    .join('');
-
   const listaDe = (clase, textos) =>
     textos.length ? `<ul class="factores ${clase}">${textos.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : '';
+
+  const escenarios = escenariosDe(r);
+  const pestanas =
+    escenarios.length > 1
+      ? `<div class="pestanas" role="tablist" aria-label="Escenarios del cielo">${escenarios
+          .map((e, i) => `<button type="button" role="tab" data-escenario="${i}" aria-selected="${i === 0}">${esc(e.nombre)}<small>${e.puntaje}</small></button>`)
+          .join('')}</div>`
+      : '';
 
   const filasHorizonte = clima.horizonte
     .map(
@@ -342,6 +767,10 @@ function pintarResultado(r) {
         `<tr><th>A ${h.km} km hacia el sol</th><td>bajas ${numero(h.bajas)} %, medias ${numero(h.medias)} %, altas ${numero(h.altas)} %</td></tr>`,
     )
     .join('');
+  const vientos = CAPAS.map((c) => {
+    const v = clima.vientos[c.id];
+    return v ? `${c.nombre.toLowerCase()} del ${nombreRumbo(v.desde).sigla} a ${Math.round(v.kmh)} km/h` : null;
+  }).filter(Boolean);
 
   let filaFoto = '<tr><th>Foto</th><td>sin foto</td></tr>';
   if (r.foto) {
@@ -351,6 +780,12 @@ function pintarResultado(r) {
         ? `<tr><th>Foto</th><td>${detalle} No entró en el cálculo.</td></tr>`
         : `<tr><th>Foto</th><td>${detalle} Sola daría ${p.puntajeFoto} puntos; pesa ${Math.round(p.pesoFoto * 100)} % del resultado.</td></tr>`;
   }
+  const filaConjunto = p.conjunto
+    ? `<tr><th>${p.conjunto.n} pronósticos paralelos</th><td>de ${Math.round(p.conjunto.p10)} a ${Math.round(p.conjunto.p90)} puntos; la mitad queda por debajo de ${Math.round(p.conjunto.p50)}</td></tr>`
+    : '';
+
+  const haySatelite = r.sat !== null;
+  const hayBrujula = brujula.hayBrujula();
 
   $('resultado').innerHTML = `
     <div class="tarjeta resultado cat-${p.categoria.id}">
@@ -371,13 +806,24 @@ function pintarResultado(r) {
       <div class="veredicto">
         <h2>${p.categoria.nombre}</h2>
         <p>${VEREDICTOS[p.categoria.id]}</p>
+        <p class="rango">Lo más probable: entre <b>${p.rango[0]}</b> y <b>${p.rango[1]}</b> puntos</p>
         <p class="tenue">Confianza ${p.confianza.nivel.nombre} · ${esc(nombreLugar)} · ${esc(diaTexto(atardecer, zona, ahora))}${falta > 0 ? ` · faltan ${duracion(falta)}` : ''}</p>
       </div>
 
       ${avisos.length ? `<ul class="avisos">${avisos.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
 
-      <h3>Probabilidades</h3>
-      <div class="probs">${probs}</div>
+      <h3>Así se vería</h3>
+      ${pestanas}
+      <canvas id="cielo" class="cielo" width="420" height="250" role="img" aria-label="Ilustración del cielo al atardecer según el pronóstico"></canvas>
+      <p id="cielo-pie" class="nota"></p>
+      <p class="tenue">Ilustración hecha con los datos, no una foto: la cantidad de nubes de cada capa y el color salen del pronóstico; las formas son inventadas. Arriba va lo que habrá sobre ti y, bajando hacia el horizonte, lo que habrá hasta 300 km hacia el sol.</p>
+
+      ${bloqueProbabilidades(p)}
+      ${bloqueModelos(p)}
+      ${bloqueNubes(r)}
+      ${bloqueEvolucion(r)}
+
+      ${haySatelite ? '<h3>El cielo ahora, desde el satélite</h3><div id="sat"></div>' : ''}
 
       <h3>Cuándo</h3>
       <ol class="ventana">
@@ -391,35 +837,61 @@ function pintarResultado(r) {
       <div class="rumbo">
         <svg viewBox="0 0 72 72" aria-hidden="true">
           <circle cx="36" cy="36" r="33" fill="rgba(0,0,0,0.28)" stroke="rgba(255,255,255,0.18)"/>
-          <text x="36" y="15" text-anchor="middle" font-size="9" fill="#a9a4b8">N</text>
-          <g transform="rotate(${r.azimut.toFixed(1)} 36 36)">
-            <path d="M36 9 L43 36 L36 31 L29 36 Z" fill="#ffb347"/>
-            <circle cx="36" cy="36" r="3" fill="#f4efe8"/>
+          <g id="dial-rosa">
+            <text x="36" y="15" text-anchor="middle" font-size="9" fill="#a9a4b8">N</text>
+            <g transform="rotate(${r.azimut.toFixed(1)} 36 36)">
+              <path d="M36 9 L43 36 L36 31 L29 36 Z" fill="#ffb347"/>
+              <circle cx="36" cy="36" r="3" fill="#f4efe8"/>
+            </g>
           </g>
+          <path id="dial-frente" d="M36 0 L40 7 L32 7 Z" fill="#f4efe8" hidden/>
         </svg>
-        <p>Hacia el <strong>${rumbo.nombre}</strong> (${Math.round(r.azimut)}°, ${rumbo.sigla}).<br><span class="tenue">Por ahí se pone el sol ese día.</span></p>
+        <p>Hacia el <strong>${rumbo.nombre}</strong> (${Math.round(r.azimut)}°, ${rumbo.sigla}).<br><span class="tenue" id="rumbo-guia">Por ahí se pone el sol ese día.</span></p>
       </div>
+      ${hayBrujula ? '<button type="button" id="boton-brujula" class="secundario ancho" data-brujula>Guiarme con la brújula del celular</button><p class="tenue">Sostén el celular de pie, como para tomar la foto, o acostado apuntando con el borde de arriba. La flecha naranja queda arriba cuando miras hacia el atardecer. Puede fallar unos grados cerca de metal o imanes.</p>' : ''}
 
       <h3>Por qué</h3>
       ${listaDe('favor', p.aFavor)}
       ${listaDe('contra', p.enContra)}
       ${listaDe('notas', p.notas)}
 
+      ${bloqueParecidos(r)}
+
       <details>
         <summary>Datos usados</summary>
         <table class="datos">
           <tr><th>Lugar</th><td>${r.lat.toFixed(4)}, ${r.lon.toFixed(4)}${zona ? ` · ${esc(zona)}` : ''}</td></tr>
+          <tr><th>Fuente del tiempo</th><td>${FUENTES[clima.fuente] || 'Open-Meteo'}</td></tr>
           <tr><th>Nubes sobre el lugar a esa hora</th><td>bajas ${numero(clima.local.bajas)} %, medias ${numero(clima.local.medias)} %, altas ${numero(clima.local.altas)} %</td></tr>
           ${filasHorizonte}
+          <tr><th>Viento que mueve las nubes</th><td>${vientos.length ? vientos.join(' · ') : 'sin dato'}</td></tr>
           <tr><th>Humedad y visibilidad</th><td>${numero(clima.local.humedad)} % · ${numero(clima.local.visibilidadM / 1000, 1)} km</td></tr>
           <tr><th>Aerosoles</th><td>${clima.aire ? `profundidad óptica ${numero(clima.aire.aod, 2)} · PM2.5 ${numero(clima.aire.pm25, 1)} µg/m³` : 'sin dato'}</td></tr>
           <tr><th>Lluvia</th><td>${numero(clima.local.lluviaPreviaMm, 1)} mm en las horas previas · ${numero(clima.local.lluviaAhoraMm, 1)} mm a esa hora</td></tr>
           ${filaFoto}
-          <tr><th>Puntaje solo con el pronóstico</th><td>${p.puntajePronostico}</td></tr>
+          <tr><th>Puntaje del pronóstico de mayor detalle</th><td>${p.puntajePronostico}</td></tr>
+          <tr><th>Consenso (sin la foto)</th><td>${p.puntajeConsenso}</td></tr>
+          ${filaConjunto}
         </table>
       </details>
     </div>`;
   $('resultado').hidden = false;
+
+  pintarEscenario();
+  const evolucion = $('evolucion');
+  if (evolucion) activarGrafico(evolucion, clima.serie, { horaLarga: (t) => hora(new Date(t * 1000), zona) });
+  pintarSatelite(r);
+  pintarBrujula();
+}
+
+function alTocarResultado(e) {
+  const pestana = e.target.closest('[data-escenario]');
+  if (pestana) {
+    estado.escenario = Number(pestana.dataset.escenario);
+    pintarEscenario();
+    return;
+  }
+  if (e.target.closest('[data-brujula]')) alTocarBrujulaGuia();
 }
 
 // ---------- Historial ----------
@@ -427,7 +899,7 @@ function pintarResultado(r) {
 function recordar(r) {
   const iso = r.atardecer.toISOString();
   estado.lista = historial.registrar(estado.lista, {
-    id: historial.idDe(iso, r.lat, r.lon),
+    id: r.id,
     creado: r.ahora.toISOString(),
     atardecer: iso,
     lat: Number(r.lat.toFixed(3)),
@@ -437,6 +909,8 @@ function recordar(r) {
     puntaje: r.prediccion.puntaje,
     categoria: r.prediccion.categoria.id,
     confianza: r.prediccion.confianza.nivel.id,
+    rango: r.prediccion.rango,
+    rasgos: r.rasgos,
     miniatura: r.foto ? r.foto.miniatura : null,
   });
   historial.guardar(estado.lista);
@@ -449,7 +923,6 @@ function pintarHistorial() {
     caja.innerHTML = '<p class="nota tenue">Aquí quedan tus predicciones. Cuando pase cada atardecer, cuéntale a la app cómo fue de verdad: así se mide qué tanto acierta.</p>';
     return;
   }
-  const nombres = Object.fromEntries(PESOS.categorias.map((c) => [c.id, c.nombre]));
   const ahora = Date.now();
   const s = historial.resumen(estado.lista);
   let resumen = 'Todavía no has calificado ningún atardecer.';
@@ -464,13 +937,13 @@ function pintarHistorial() {
       const titulo = `${diaTexto(fecha, e.zona)} · ${e.lugar || `${e.lat.toFixed(2)}, ${e.lon.toFixed(2)}`}`;
       const pasado = fecha.valueOf() + 20 * 60000 < ahora;
       const botones = historial.ORDEN.map(
-        (id) => `<button type="button" data-calificar="${id}" aria-pressed="${e.real === id}">${nombres[id]}</button>`,
+        (id) => `<button type="button" data-calificar="${id}" aria-pressed="${e.real === id}">${NOMBRES[id]}</button>`,
       ).join('');
       return `<li data-id="${esc(e.id)}">
         ${e.miniatura ? `<img src="${esc(e.miniatura)}" alt="">` : '<div class="sin-foto"></div>'}
         <div class="cuerpo">
           <p class="titulo">${esc(titulo)}</p>
-          <p class="tenue">Predicho: ${nombres[e.categoria] || e.categoria} (${e.puntaje}) · atardecer ${esc(hora(fecha, e.zona))}</p>
+          <p class="tenue">Predicho: ${NOMBRES[e.categoria] || e.categoria} (${e.puntaje}) · atardecer ${esc(hora(fecha, e.zona))}</p>
           ${pasado ? `<p class="tenue">¿Cómo fue de verdad?</p><div class="calificar">${botones}</div>` : '<p class="tenue">Podrás calificarlo cuando pase.</p>'}
           <button type="button" class="enlace" data-quitar>Quitar</button>
         </div>
@@ -485,10 +958,10 @@ function alTocarHistorial(e) {
   const fila = e.target.closest('li[data-id]');
   if (!fila) return;
   const id = fila.dataset.id;
-  const calificar = e.target.closest('[data-calificar]');
-  if (calificar) {
+  const boton = e.target.closest('[data-calificar]');
+  if (boton) {
     const actual = estado.lista.find((x) => x.id === id);
-    const nuevo = actual && actual.real === calificar.dataset.calificar ? null : calificar.dataset.calificar;
+    const nuevo = actual && actual.real === boton.dataset.calificar ? null : boton.dataset.calificar;
     estado.lista = historial.calificar(estado.lista, id, nuevo);
   } else if (e.target.closest('[data-quitar]')) {
     estado.lista = historial.quitar(estado.lista, id);
@@ -499,6 +972,166 @@ function alTocarHistorial(e) {
   pintarHistorial();
 }
 
+// ---------- Archivo de atardeceres reales ----------
+
+const TOPE_POR_TANDA = 30;
+
+let importando = Promise.resolve();
+// Las tandas se atienden de una en una, en el orden en que llegan.
+function importarFotos(ficheros) {
+  const copia = [...ficheros];
+  importando = importando.then(() => importarTanda(copia)).catch(() => {});
+  return importando;
+}
+
+async function importarTanda(ficheros) {
+  const lista = ficheros.slice(0, TOPE_POR_TANDA);
+  if (lista.length === 0) return;
+  const sitio = lugarEscrito();
+  const ahora = new Date();
+  let guardadas = 0;
+  const saltadas = [];
+
+  for (let i = 0; i < lista.length; i++) {
+    const fichero = lista[i];
+    avisar(`Leyendo foto ${i + 1} de ${lista.length}…`, false, 'archivo-estado');
+    try {
+      const imagen = await analizarImagen(fichero, { anchoMiniatura: 128 });
+      let exif = null;
+      try {
+        exif = leerExif(await fichero.arrayBuffer());
+      } catch {
+        exif = null;
+      }
+      if (!exif || !exif.instante) {
+        saltadas.push(`${fichero.name}: no trae fecha`);
+        continue;
+      }
+      const lat = exif.lat !== null ? exif.lat : sitio ? sitio.lat : null;
+      const lon = exif.lat !== null ? exif.lon : sitio ? sitio.lon : null;
+      if (lat === null) {
+        saltadas.push(`${fichero.name}: no trae ubicación (elige un lugar arriba y vuelve a importarla)`);
+        continue;
+      }
+      const atardecer = proximoAtardecer(exif.instante, lat, lon);
+      if (!atardecer) {
+        saltadas.push(`${fichero.name}: ese día no hubo atardecer en ese lugar`);
+        continue;
+      }
+      if (atardecer > ahora) {
+        saltadas.push(`${fichero.name}: su atardecer todavía no ha pasado`);
+        continue;
+      }
+      const azimut = posicionSol(atardecer, lat, lon).azimut;
+      const clima = await pedirClima({ lat, lon, azimut, atardecer, ahora });
+      const pron = puntuarPronostico(clima.local, clima.horizonte, clima.aire);
+      const minutosAntes = Math.round((atardecer - exif.instante) / 60000);
+      // Solo una foto tomada cerca del atardecer muestra cómo salió.
+      const esDelAtardecer = minutosAntes <= 75 && minutosAntes >= -45;
+      const iso = atardecer.toISOString();
+      estado.archivo = archivo.agregar(estado.archivo, {
+        id: `foto|${historial.idDe(iso, lat, lon)}`,
+        atardecer: iso,
+        lat: Number(lat.toFixed(3)),
+        lon: Number(lon.toFixed(3)),
+        zona: clima.zona,
+        miniatura: imagen.miniatura,
+        color: imagen.color,
+        minutosAntes,
+        sugerida: esDelAtardecer ? archivo.sugerir(imagen.color) : null,
+        real: null,
+        puntajeModelo: Math.round(pron.puntaje),
+        categoriaModelo: categoriaDe(pron.puntaje).id,
+        rasgos: archivo.rasgosDe(pron),
+      });
+      guardadas++;
+      archivo.guardar(estado.archivo);
+      pintarArchivo();
+      await espera(250);
+    } catch (e) {
+      saltadas.push(`${fichero.name}: ${e.codigo === 'sin_conexion' ? 'sin conexión' : e.message || 'no se pudo leer'}`);
+      if (e.codigo === 'sin_conexion') break;
+    }
+  }
+
+  const partes = [`${guardadas} foto${guardadas === 1 ? '' : 's'} guardada${guardadas === 1 ? '' : 's'}.`];
+  if (ficheros.length > TOPE_POR_TANDA) partes.push(`Se leen hasta ${TOPE_POR_TANDA} por tanda: importa el resto después.`);
+  if (saltadas.length) partes.push(`Sin guardar: ${saltadas.join('; ')}.`);
+  avisar(partes.join(' '), guardadas === 0, 'archivo-estado');
+  $('archivo-varias').value = '';
+  if (estado.ultimo) pintarResultado(estado.ultimo);
+}
+
+function pintarArchivo() {
+  const caja = $('archivo-lista');
+  const sitio = lugarEscrito();
+  const enlace = $('fotos-publicas');
+  enlace.href = sitio
+    ? `https://www.flickr.com/search/?lat=${sitio.lat.toFixed(1)}&lon=${sitio.lon.toFixed(1)}&radius=30&has_geo=1&text=atardecer`
+    : 'https://www.flickr.com/search/?text=atardecer';
+
+  if (estado.archivo.length === 0) {
+    caja.innerHTML = '';
+    return;
+  }
+  const conResultado = estado.archivo.filter((e) => archivo.ORDEN.includes(e.real ?? e.sugerida));
+  let iguales = 0;
+  let cercanas = 0;
+  for (const e of conResultado) {
+    const d = Math.abs(archivo.ORDEN.indexOf(e.categoriaModelo) - archivo.ORDEN.indexOf(e.real ?? e.sugerida));
+    if (d === 0) iguales++;
+    if (d <= 1) cercanas++;
+  }
+  const resumen = conResultado.length
+    ? `${estado.archivo.length} fotos. En ${conResultado.length} con resultado, el modelo habría dicho lo mismo en ${iguales} y quedado a un paso en ${cercanas - iguales}.`
+    : `${estado.archivo.length} fotos, ninguna tomada cerca del atardecer todavía.`;
+
+  const fichas = estado.archivo
+    .map((e) => {
+      const fecha = new Date(e.atardecer);
+      const botones = archivo.ORDEN.map((id) => {
+        const clase = e.real === null && e.sugerida === id ? ' class="sugerida"' : '';
+        return `<button type="button" data-calificar="${id}" aria-pressed="${e.real === id}"${clase}>${NOMBRES[id]}</button>`;
+      }).join('');
+      const cuando =
+        e.sugerida === null && e.real === null
+          ? `Foto de ${duracion(Math.abs(e.minutosAntes) * 60000)} ${e.minutosAntes > 0 ? 'antes' : 'después'} del atardecer: no muestra cómo salió. Califícalo si lo recuerdas.`
+          : e.real === null
+            ? `Por el color de la foto (${e.color} de 100) parece ${NOMBRES[e.sugerida].toLowerCase()}. Corrígelo si no.`
+            : `Color en la foto: ${numero(e.color)} de 100.`;
+      return `<li data-id="${esc(e.id)}">
+        <img src="${esc(e.miniatura)}" alt="">
+        <div class="cuerpo">
+          <p class="titulo">${esc(diaTexto(fecha, e.zona))} · atardecer ${esc(hora(fecha, e.zona))}</p>
+          <p class="tenue">Con el tiempo de ese día, el modelo habría dicho: ${NOMBRES[e.categoriaModelo]} (${e.puntajeModelo}).</p>
+          <p class="tenue">${esc(cuando)}</p>
+          <div class="calificar">${botones}</div>
+          <button type="button" class="enlace" data-quitar>Quitar</button>
+        </div>
+      </li>`;
+    })
+    .join('');
+  caja.innerHTML = `<p class="nota">${esc(resumen)}</p><ul class="lista-historial">${fichas}</ul>`;
+}
+
+function alTocarArchivo(e) {
+  const fila = e.target.closest('li[data-id]');
+  if (!fila) return;
+  const id = fila.dataset.id;
+  const boton = e.target.closest('[data-calificar]');
+  if (boton) {
+    const actual = estado.archivo.find((x) => x.id === id);
+    const nuevo = actual && actual.real === boton.dataset.calificar ? null : boton.dataset.calificar;
+    estado.archivo = archivo.calificar(estado.archivo, id, nuevo);
+  } else if (e.target.closest('[data-quitar]')) {
+    estado.archivo = archivo.quitar(estado.archivo, id);
+  } else {
+    return;
+  }
+  archivo.guardar(estado.archivo);
+  pintarArchivo();
+}
+
 // ---------- Arranque ----------
 
 $('archivo').addEventListener('change', (e) => alElegirFoto(e.target.files[0]));
@@ -506,7 +1139,12 @@ $('quitar-foto').addEventListener('click', quitarFoto);
 $('mi-ubicacion').addEventListener('click', usarMiUbicacion);
 $('form-buscar').addEventListener('submit', alBuscar);
 $('predecir').addEventListener('click', predecirAhora);
+$('resultado').addEventListener('click', alTocarResultado);
 $('historial').addEventListener('click', alTocarHistorial);
+$('archivo-varias').addEventListener('change', (e) => importarFotos(e.target.files));
+$('archivo-lista').addEventListener('click', alTocarArchivo);
+$('leer-brujula').addEventListener('click', alTocarBrujulaFoto);
+$('leer-brujula').hidden = !brujula.hayBrujula();
 for (const id of ['lat', 'lon']) {
   $(id).addEventListener('input', () => {
     estado.lugar = null;
@@ -526,3 +1164,4 @@ try {
   /* sin almacenamiento: se empieza en blanco */
 }
 pintarHistorial();
+pintarArchivo();
