@@ -41,6 +41,14 @@ export function posicionSol(fecha, lat, lon) {
   };
 }
 
+/** Punto de la Tierra que tiene el sol justo encima en ese instante. */
+export function puntoSubsolar(fecha) {
+  const d = aDias(fecha);
+  const l = longitudEcliptica(anomaliaMedia(d));
+  const lon = (ascensionRecta(l) - tiempoSideral(d, 0)) / RAD;
+  return { lat: declinacion(l) / RAD, lon: ((((lon + 180) % 360) + 360) % 360) - 180 };
+}
+
 const transitoAprox = (ht, lw, n) => J0 + (ht + lw) / (2 * Math.PI) + n;
 const transitoSolar = (ds, m, l) => J2000 + ds + 0.0053 * Math.sin(m) - 0.0069 * Math.sin(2 * l);
 

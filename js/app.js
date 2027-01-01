@@ -1,6 +1,6 @@
 // Interfaz: une la foto, el lugar, el pronóstico, el satélite y el puntaje.
 
-import { posicionSol, proximoAtardecer, momentosDelAtardecer, nombreRumbo, diferenciaAngular, destino } from './sol.js';
+import { posicionSol, proximoAtardecer, momentosDelAtardecer, nombreRumbo, diferenciaAngular, destino, puntoSubsolar } from './sol.js';
 import { pedirClima, pedirConjunto, pedirModelos, buscarLugar } from './clima.js';
 import { predecir, puntuarPronostico, categoriaDe } from './puntaje.js';
 import { PESOS } from './pesos.js';
@@ -9,6 +9,8 @@ import { analizarImagen, describirAnalisis } from './foto.js';
 import { pintarCielo, escenaDe } from './cielo.js';
 import { cargarSatelite, leerSatelite, VISTA } from './satelite.js';
 import { graficoNubes, activarGrafico, describirEvolucion, CAPAS } from './grafico.js';
+import { cargarRelieve, perfilHorizonte, puestaTerreno, horizonteEn, refraccion, bordeDelSol } from './relieve.js';
+import { graficoHorizonte } from './horizonte.js';
 import * as brujula from './brujula.js';
 import * as historial from './historial.js';
 import * as archivo from './archivo.js';
@@ -30,7 +32,18 @@ const estado = {
   ultimo: null, // último resultado pintado
   escenario: 0,
   brujula: { apagar: null, rumbo: null, precision: null, error: null },
+  escena: null, // escena 3D, si el navegador la soporta
+  relieves: new Map(), // relieve ya descargado, por lugar
+  turno: 0, // para descartar respuestas de una consulta vieja
+  lugarManual: false, // el lugar lo eligió la persona en esta sesión
+  vistaElegida: false,
+  minutoTocado: false,
+  minutoDe: null,
+  terrenoPuesto: null,
 };
+const RAD = Math.PI / 180;
+const MIN_ANTES = 180;
+const MIN_DESPUES = 40;
 
 // ---------- Utilidades ----------
 
@@ -97,6 +110,56 @@ function ponerLugar(lat, lon, de, nombre = null) {
   estado.lugarDeFoto = false;
   origen('origen-lugar', nombre ? `${nombre} · ${de}` : `Ubicación ${de}`);
   pintarArchivo();
+  pintarLugarActual();
+  if (estado.escena) estado.escena.volarA(lat, lon);
+  if (!nombre) nombrarLugar(lat, lon, de);
+}
+
+/** Busca el nombre de la ciudad de unas coordenadas (redondeadas a ~1 km). */
+async function nombrarLugar(lat, lon, de) {
+  try {
+    const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat.toFixed(2)}&longitude=${lon.toFixed(2)}&localityLanguage=es`;
+    const d = await (await fetch(url)).json();
+    const ciudad = d.city || d.locality;
+    if (!ciudad) return;
+    const sitio = lugarEscrito();
+    if (estado.lugar || !sitio || sitio.lat.toFixed(4) !== lat.toFixed(4) || sitio.lon.toFixed(4) !== lon.toFixed(4)) return;
+    const nombre = [ciudad, d.countryName].filter(Boolean).join(', ');
+    estado.lugar = nombre;
+    origen('origen-lugar', `${nombre} · ${de}`);
+    pintarLugarActual();
+    const r = estado.ultimo;
+    if (r && !r.lugar && r.lat.toFixed(4) === lat.toFixed(4) && r.lon.toFixed(4) === lon.toFixed(4)) {
+      r.lugar = nombre;
+      const el = $('sobre-lugar');
+      if (el) el.textContent = nombre;
+      try {
+        localStorage.setItem(CLAVE_LUGAR, JSON.stringify({ lat, lon, lugar: nombre }));
+      } catch {
+        /* sin almacenamiento: no pasa nada */
+      }
+    }
+  } catch {
+    /* sin nombre: se quedan las coordenadas */
+  }
+}
+
+function pintarLugarActual(texto = null) {
+  const sitio = lugarEscrito();
+  $('lugar-actual').textContent = texto || estado.lugar || (sitio ? `${sitio.lat.toFixed(2)}, ${sitio.lon.toFixed(2)}` : 'Elegir lugar');
+}
+
+function avisarEscena(texto) {
+  const el = $('escena-estado');
+  el.textContent = texto || '';
+  el.hidden = !texto;
+}
+
+let prontoId = 0;
+/** Lanza la predicción en cuanto el lugar queda quieto. */
+function predecirPronto() {
+  clearTimeout(prontoId);
+  prontoId = setTimeout(predecirAhora, 250);
 }
 
 function lugarEscrito() {
@@ -203,18 +266,32 @@ function quitarFoto() {
 
 // ---------- Lugar ----------
 
-function usarMiUbicacion() {
+function usarMiUbicacion({ silencioso = false } = {}) {
   if (!('geolocation' in navigator) || !window.isSecureContext) {
-    avisar('Este navegador no da la ubicación aquí (solo en páginas seguras). Busca el lugar por nombre.', true);
+    if (!silencioso) avisar('Este navegador no da la ubicación aquí (solo en páginas seguras). Busca el lugar por nombre.', true);
+    pintarLugarActual();
     return;
   }
-  avisar('Leyendo tu ubicación…');
+  if (!silencioso) avisar('Leyendo tu ubicación…');
   navigator.geolocation.getCurrentPosition(
     (p) => {
-      ponerLugar(p.coords.latitude, p.coords.longitude, 'del navegador');
+      if (silencioso && estado.lugarManual) return;
+      const lat = p.coords.latitude;
+      const lon = p.coords.longitude;
+      const antes = lugarEscrito();
+      // a menos de un kilómetro del lugar que ya estaba: no hay nada que cambiar
+      const cerca = antes && Math.hypot(antes.lat - lat, (antes.lon - lon) * Math.cos(lat * RAD)) < 0.009;
       avisar('');
+      if (cerca && (estado.ultimo || silencioso)) return;
+      ponerLugar(lat, lon, 'del navegador');
+      predecirPronto();
     },
     (e) => {
+      pintarLugarActual();
+      if (silencioso) {
+        if (!lugarEscrito()) avisar('No pude leer tu ubicación. Busca tu ciudad aquí abajo para empezar.', true);
+        return;
+      }
       avisar(
         e.code === 1
           ? 'No diste permiso de ubicación. Busca el lugar por nombre o escribe las coordenadas.'
@@ -251,6 +328,8 @@ async function alBuscar(evento) {
       const l = lugares[Number(boton.dataset.i)];
       ponerLugar(l.lat, l.lon, 'del buscador', l.nombre);
       lista.hidden = true;
+      estado.lugarManual = true;
+      predecirPronto();
     };
   } catch (e) {
     avisar(e.codigo === 'sin_conexion' ? 'Sin conexión: no pude buscar el lugar.' : 'No pude buscar el lugar.', true);
@@ -317,6 +396,8 @@ function pintarBrujula() {
   texto.textContent = mensaje;
   texto.hidden = !mensaje;
 
+  if (viva && estado.escena) estado.escena.seguirRumbo(b.rumbo);
+
   // Resultado.
   const r = estado.ultimo;
   const rosa = $('dial-rosa');
@@ -365,7 +446,31 @@ function leerImagen(sat, r) {
   });
 }
 
+/** Relieve y silueta del horizonte de un lugar (se guarda para no bajarlo dos veces). */
+function relieveDe(lat, lon) {
+  const clave = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  if (!estado.relieves.has(clave)) {
+    estado.relieves.set(
+      clave,
+      cargarRelieve({ lat, lon })
+        .then((relieve) => ({ relieve, perfil: perfilHorizonte(relieve) }))
+        .catch(() => {
+          estado.relieves.delete(clave);
+          return null;
+        }),
+    );
+  }
+  return estado.relieves.get(clave);
+}
+
+function ponerTerreno(r, terreno) {
+  r.terreno = terreno;
+  r.montana = terreno ? puestaTerreno({ perfil: terreno.perfil, lat: r.lat, lon: r.lon, atardecer: r.atardecer }) : null;
+}
+
 async function predecirAhora() {
+  clearTimeout(prontoId);
+  const turno = ++estado.turno;
   const sitio = lugarEscrito();
   if (!sitio) {
     avisar('Falta el lugar: usa tu ubicación, busca una ciudad o escribe latitud y longitud.', true);
@@ -392,9 +497,11 @@ async function predecirAhora() {
 
   const boton = $('predecir');
   boton.disabled = true;
-  avisar('Consultando el pronóstico, sus 51 variantes y el satélite…');
+  avisar('');
+  avisarEscena('Consultando el pronóstico y el relieve…');
   try {
     const comunes = { lat, lon, azimut, atardecer, ahora };
+    const terrenoP = relieveDe(lat, lon);
     const cuando = instanteSatelite(atardecer, ahora);
     const satP = cuando === undefined ? Promise.resolve(null) : cargarSatelite({ lat, lon, azimut, instante: cuando }).catch(() => null);
     const [clima, conjunto, modelos] = await Promise.all([
@@ -408,6 +515,8 @@ async function predecirAhora() {
     // El satélite tiene unos segundos para llegar; si tarda, se pinta después.
     r.sat = await Promise.race([satP, espera(6000).then(() => undefined)]);
     r.lectura = leerImagen(r.sat, r);
+    ponerTerreno(r, await Promise.race([terrenoP, espera(2500).then(() => undefined)]));
+    if (turno !== estado.turno) return;
 
     const direccion = leerNumero($('direccion').value);
     const fotoUtil = foto && foto.analisis.esCielo ? foto.analisis : null;
@@ -428,9 +537,19 @@ async function predecirAhora() {
 
     estado.ultimo = r;
     estado.escenario = 0;
+    estado.minutoTocado = false;
     pintarResultado(r);
     recordar(r);
     avisar('');
+    avisarEscena(r.terreno === undefined ? 'Cargando el relieve…' : '');
+    if (r.terreno === undefined) {
+      terrenoP.then((terreno) => {
+        if (estado.ultimo !== r) return;
+        ponerTerreno(r, terreno);
+        avisarEscena('');
+        pintarResultado(r);
+      });
+    }
     if (r.sat === undefined) {
       satP.then((sat) => {
         if (estado.ultimo !== r) return;
@@ -444,8 +563,9 @@ async function predecirAhora() {
     } catch {
       /* sin almacenamiento: no pasa nada */
     }
-    $('resultado').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) {
+    if (turno !== estado.turno) return;
+    avisarEscena('');
     const mensajes = {
       sin_conexion: 'Sin conexión: no pude consultar el pronóstico. Revisa el internet e inténtalo de nuevo.',
       muy_antigua: e.message,
@@ -453,7 +573,7 @@ async function predecirAhora() {
     };
     avisar(mensajes[e.codigo] || `No pude consultar el pronóstico. ${e.message || ''}`.trim(), true);
   } finally {
-    boton.disabled = false;
+    if (turno === estado.turno) boton.disabled = false;
   }
 }
 
@@ -518,14 +638,17 @@ function textoHorizonte(despeje) {
 
 function pintarEscenario() {
   const r = estado.ultimo;
-  const lienzo = $('cielo');
-  if (!r || !lienzo) return;
+  if (!r || !$('cielo-pie')) return;
   const lista = escenariosDe(r);
   const e = lista[Math.min(estado.escenario, lista.length - 1)];
-  pintarCielo(
-    lienzo,
-    escenaDe(e, { vientoAltas: r.clima.vientos.altas, azimut: r.azimut, semilla: Math.floor(r.atardecer.valueOf() / 86400000) % 997 }),
-  );
+  const cielo = escenaDe(e, { vientoAltas: r.clima.vientos.altas, azimut: r.azimut, semilla: Math.floor(r.atardecer.valueOf() / 86400000) % 997 });
+  if (estado.escena) {
+    estado.escena.ponerCielo(cielo);
+  } else {
+    const lienzo = $('cielo');
+    lienzo.hidden = false;
+    pintarCielo(lienzo, cielo);
+  }
   const l = e.local;
   const lluvia = (l.lluviaAhoraMm ?? 0) >= 0.2 ? ' · con lluvia' : '';
   $('cielo-pie').textContent =
@@ -620,6 +743,53 @@ function bloqueEvolucion(r) {
     <div id="evolucion">${grafico}</div>`;
 }
 
+const miles = (x) => Math.round(x).toLocaleString('es-CO');
+const coma = (x, d = 1) => x.toFixed(d).replace('.', ',');
+
+/** Sol aparente (con refracción) en un instante. */
+function solEn(ms, lat, lon) {
+  const s = posicionSol(new Date(ms), lat, lon);
+  return { azimut: s.azimut, altura: s.altura + refraccion(s.altura), geometrica: s.altura };
+}
+
+const hayMontana = (r) => Boolean(r.montana && r.montana.momento && r.montana.adelantoMin >= 3);
+
+function bloqueMontana(r) {
+  const zona = r.clima.zona;
+  const titulo = '<h3>Montañas y sol</h3>';
+  if (r.terreno === undefined) return `${titulo}<p class="tenue">Cargando el relieve…</p>`;
+  if (!r.terreno) return `${titulo}<p class="tenue">No pude cargar el relieve de este lugar: la simulación va sin montañas.</p>`;
+  const m = r.montana;
+  const lineas = [];
+  if (!m.momento) {
+    lineas.push('Desde este punto el sol no se alcanza a ver en toda la tarde: el relieve lo tapa.');
+  } else if (hayMontana(r)) {
+    lineas.push(
+      `Desde aquí el sol se esconde a las ${hora(m.momento, zona)}, ${duracion(m.adelantoMin * 60000)} antes de la puesta a nivel del mar (${hora(r.atardecer, zona)}).`,
+    );
+    lineas.push(
+      `Lo tapa un relieve de ${miles(m.alturaM)} m de altura a ${coma(m.distanciaKm, m.distanciaKm < 10 ? 1 : 0)} km, que sube ${coma(m.alturaHorizonte)}° sobre el horizonte.`,
+    );
+    lineas.push(`Las nubes siguen recibiendo luz después: el color puede durar hasta las ${hora(r.momentos.finPico, zona)}.`);
+  } else {
+    lineas.push(`El horizonte hacia el sol está casi libre (${coma(Math.max(0, m.alturaHorizonte))}° de relieve): el sol se ve hasta las ${hora(m.momento, zona)}.`);
+  }
+  const camino = [];
+  for (let min = -150; min <= 10; min += 5) {
+    const t = r.atardecer.valueOf() + min * 60000;
+    camino.push({ t, ...solEn(t, r.lat, r.lon), marca: min % 30 === 0 && min < 0 });
+  }
+  const grafico = graficoHorizonte({
+    perfil: r.terreno.perfil,
+    camino,
+    centro: m.azimut ?? r.azimut,
+    puesta: m,
+    hora: (t) => hora(new Date(t), zona),
+  });
+  return `${titulo}${lineas.map((t) => `<p class="nota">${esc(t.replace(/\.\.$/, '.'))}</p>`).join('')}${grafico}
+    <p class="tenue">Silueta del relieve hacia donde baja el sol; la línea es su camino. Relieve con detalle de unos 40 m: no cuenta edificios ni árboles. Tu suelo está a ${miles(r.terreno.relieve.alturaSuelo)} m.</p>`;
+}
+
 function bloqueParecidos(r) {
   const fuente = [
     ...estado.archivo,
@@ -681,7 +851,7 @@ function pintarSatelite(r) {
   }
 
   const svg = `<svg class="s-capa" viewBox="0 0 ${VISTA.ancho} ${VISTA.alto}" aria-hidden="true">
-      <defs><marker id="punta" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#7fd6ff"/></marker></defs>
+      <defs><marker id="punta" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#d8d4cc"/></marker></defs>
       <line class="s-corredor" x1="${aqui.x.toFixed(1)}" y1="${aqui.y.toFixed(1)}" x2="${fin.x.toFixed(1)}" y2="${fin.y.toFixed(1)}"/>
       ${puntos.map((p) => `<circle class="s-zona" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${radio.toFixed(1)}"/>`).join('')}
       <circle class="s-zona" cx="${aqui.x.toFixed(1)}" cy="${aqui.y.toFixed(1)}" r="${radio.toFixed(1)}"/>
@@ -717,7 +887,7 @@ function pintarSatelite(r) {
   if (futuro && lec && lec.llegara) {
     const ll = lec.llegara;
     lineas.push(
-      `Si esas nubes solo se movieran con el viento de las nubes ${ll.capa} (del ${nombreRumbo(ll.viento.desde).nombre}, ${Math.round(ll.viento.kmh)} km/h), al atardecer habría ${pct(ll.local)} sobre ti y ${pct(ll.horizonte)} hacia el sol. La flecha azul marca de dónde vienen. Es una pista: las nubes también crecen y se deshacen en el sitio.`,
+      `Si esas nubes solo se movieran con el viento de las nubes ${ll.capa} (del ${nombreRumbo(ll.viento.desde).nombre}, ${Math.round(ll.viento.kmh)} km/h), al atardecer habría ${pct(ll.local)} sobre ti y ${pct(ll.horizonte)} hacia el sol. La flecha marca de dónde vienen. Es una pista: las nubes también crecen y se deshacen en el sitio.`,
     );
   }
 
@@ -735,6 +905,10 @@ function pintarResultado(r) {
   const zona = clima.zona;
   const falta = atardecer - ahora;
   const rumbo = nombreRumbo(r.azimut);
+  if (!r.lugar && estado.lugar) {
+    const sitio = lugarEscrito();
+    if (sitio && sitio.lat.toFixed(4) === r.lat.toFixed(4) && sitio.lon.toFixed(4) === r.lon.toFixed(4)) r.lugar = estado.lugar;
+  }
   const nombreLugar = r.lugar || `${r.lat.toFixed(2)}, ${r.lon.toFixed(2)}`;
 
   const avisos = [];
@@ -746,9 +920,6 @@ function pintarResultado(r) {
   if (r.foto && !r.foto.analisis.esCielo) {
     avisos.push('La foto no parece de cielo (o está muy oscura): usé solo el pronóstico.');
   }
-
-  const largoArco = Math.PI * 90;
-  const lleno = (largoArco * p.puntaje) / 100;
 
   const listaDe = (clase, textos) =>
     textos.length ? `<ul class="factores ${clase}">${textos.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : '';
@@ -787,36 +958,32 @@ function pintarResultado(r) {
   const haySatelite = r.sat !== null;
   const hayBrujula = brujula.hayBrujula();
 
-  $('resultado').innerHTML = `
-    <div class="tarjeta resultado cat-${p.categoria.id}">
-      <div class="medidor">
-        <svg viewBox="0 0 220 126" role="img" aria-label="Puntaje ${p.puntaje} de 100">
-          <defs>
-            <linearGradient id="degradado" x1="0" y1="0" x2="1" y2="0">
-              <stop offset="0" stop-color="#ffb347"/><stop offset="0.55" stop-color="#ff6b5e"/><stop offset="1" stop-color="#b2559a"/>
-            </linearGradient>
-          </defs>
-          <path class="medidor-fondo" d="M 20 110 A 90 90 0 0 1 200 110"/>
-          <path class="medidor-valor" d="M 20 110 A 90 90 0 0 1 200 110" stroke-dasharray="${lleno.toFixed(1)} ${largoArco.toFixed(1)}"/>
-          <line class="medidor-linea" x1="4" y1="122" x2="216" y2="122"/>
-        </svg>
-        <div class="medidor-texto"><strong>${p.puntaje}</strong><span>de 100</span></div>
-      </div>
+  const conMontana = hayMontana(r);
+  const claves = [
+    ['Rango probable', `${p.rango[0]}–${p.rango[1]}`],
+    ['Confianza', p.confianza.nivel.nombre.toLowerCase()],
+    [conMontana ? 'Sol tras la montaña' : 'Puesta del sol', hora(conMontana ? r.montana.momento : atardecer, zona)],
+    falta > 0 ? ['Faltan', duracion(falta)] : ['Puesta', hora(atardecer, zona)],
+  ];
 
-      <div class="veredicto">
+  $('resultado').innerHTML = `
+    <div class="resultado cat-${p.categoria.id}">
+      <header class="resumen">
+        <p class="sobre"><span id="sobre-lugar">${esc(nombreLugar)}</span> · ${esc(diaTexto(atardecer, zona, ahora))}</p>
+        <div class="cifra" role="img" aria-label="Puntaje ${p.puntaje} de 100"><strong>${p.puntaje}</strong><span>/100</span></div>
         <h2>${p.categoria.nombre}</h2>
-        <p>${VEREDICTOS[p.categoria.id]}</p>
-        <p class="rango">Lo más probable: entre <b>${p.rango[0]}</b> y <b>${p.rango[1]}</b> puntos</p>
-        <p class="tenue">Confianza ${p.confianza.nivel.nombre} · ${esc(nombreLugar)} · ${esc(diaTexto(atardecer, zona, ahora))}${falta > 0 ? ` · faltan ${duracion(falta)}` : ''}</p>
-      </div>
+        <p class="veredicto">${VEREDICTOS[p.categoria.id]}</p>
+        <dl class="claves">${claves.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
+      </header>
 
       ${avisos.length ? `<ul class="avisos">${avisos.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
 
-      <h3>Así se vería</h3>
+      <h3>Cielo previsto</h3>
       ${pestanas}
-      <canvas id="cielo" class="cielo" width="420" height="250" role="img" aria-label="Ilustración del cielo al atardecer según el pronóstico"></canvas>
       <p id="cielo-pie" class="nota"></p>
-      <p class="tenue">Ilustración hecha con los datos, no una foto: la cantidad de nubes de cada capa y el color salen del pronóstico; las formas son inventadas. Arriba va lo que habrá sobre ti y, bajando hacia el horizonte, lo que habrá hasta 300 km hacia el sol.</p>
+      <p class="tenue">La simulación usa estos datos: la cantidad de nubes de cada capa, la luz y el relieve salen de las fuentes; las formas de las nubes son inventadas.</p>
+
+      ${bloqueMontana(r)}
 
       ${bloqueProbabilidades(p)}
       ${bloqueModelos(p)}
@@ -827,28 +994,33 @@ function pintarResultado(r) {
 
       <h3>Cuándo</h3>
       <ol class="ventana">
-        <li><span>Llega desde</span><strong>${hora(momentos.horaDorada, zona)}</strong><span>empieza la luz dorada</span></li>
-        <li class="clave"><span>Atardecer</span><strong>${hora(atardecer, zona)}</strong><span>el sol toca el horizonte</span></li>
+        ${
+          conMontana && r.montana.momento.valueOf() - 20 * 60000 < momentos.horaDorada.valueOf()
+            ? `<li><span>Llega desde</span><strong>${hora(new Date(r.montana.momento.valueOf() - 20 * 60000), zona)}</strong><span>para ver el sol antes de que se esconda</span></li>`
+            : `<li><span>Llega desde</span><strong>${hora(momentos.horaDorada, zona)}</strong><span>empieza la luz dorada</span></li>`
+        }
+        ${conMontana ? `<li class="clave"><span>Sol tras la montaña</span><strong>${hora(r.montana.momento, zona)}</strong><span>deja de verse desde aquí</span></li>` : ''}
+        <li class="${conMontana ? '' : 'clave'}"><span>${conMontana ? 'Puesta a nivel del mar' : 'Atardecer'}</span><strong>${hora(atardecer, zona)}</strong><span>el sol toca el horizonte</span></li>
         <li class="clave"><span>Pico de color (estimado)</span><strong>${hora(momentos.inicioPico, zona)} – ${hora(momentos.finPico, zona)}</strong><span>cuando se encienden las nubes</span></li>
         <li><span>Quédate hasta</span><strong>${hora(momentos.finHoraAzul, zona)}</strong><span>termina la hora azul</span></li>
       </ol>
 
       <h3>Hacia dónde mirar</h3>
       <div class="rumbo">
-        <svg viewBox="0 0 72 72" aria-hidden="true">
-          <circle cx="36" cy="36" r="33" fill="rgba(0,0,0,0.28)" stroke="rgba(255,255,255,0.18)"/>
+        <svg class="dial" viewBox="0 0 72 72" aria-hidden="true">
+          <circle class="dial-aro" cx="36" cy="36" r="33"/>
           <g id="dial-rosa">
-            <text x="36" y="15" text-anchor="middle" font-size="9" fill="#a9a4b8">N</text>
+            <text class="dial-n" x="36" y="15" text-anchor="middle">N</text>
             <g transform="rotate(${r.azimut.toFixed(1)} 36 36)">
-              <path d="M36 9 L43 36 L36 31 L29 36 Z" fill="#ffb347"/>
-              <circle cx="36" cy="36" r="3" fill="#f4efe8"/>
+              <path class="dial-flecha" d="M36 9 L42 36 L36 32 L30 36 Z"/>
+              <circle class="dial-centro" cx="36" cy="36" r="2.5"/>
             </g>
           </g>
-          <path id="dial-frente" d="M36 0 L40 7 L32 7 Z" fill="#f4efe8" hidden/>
+          <path id="dial-frente" class="dial-centro" d="M36 0 L40 7 L32 7 Z" hidden/>
         </svg>
         <p>Hacia el <strong>${rumbo.nombre}</strong> (${Math.round(r.azimut)}°, ${rumbo.sigla}).<br><span class="tenue" id="rumbo-guia">Por ahí se pone el sol ese día.</span></p>
       </div>
-      ${hayBrujula ? '<button type="button" id="boton-brujula" class="secundario ancho" data-brujula>Guiarme con la brújula del celular</button><p class="tenue">Sostén el celular de pie, como para tomar la foto, o acostado apuntando con el borde de arriba. La flecha naranja queda arriba cuando miras hacia el atardecer. Puede fallar unos grados cerca de metal o imanes.</p>' : ''}
+      ${hayBrujula ? '<button type="button" id="boton-brujula" class="secundario ancho" data-brujula>Guiarme con la brújula del celular</button><p class="tenue">Sostén el celular de pie, como para tomar la foto, o acostado apuntando con el borde de arriba. La flecha queda arriba cuando miras hacia el atardecer, y la simulación gira contigo. Puede fallar unos grados cerca de metal o imanes.</p>' : ''}
 
       <h3>Por qué</h3>
       ${listaDe('favor', p.aFavor)}
@@ -877,6 +1049,7 @@ function pintarResultado(r) {
     </div>`;
   $('resultado').hidden = false;
 
+  actualizarEscena(r);
   pintarEscenario();
   const evolucion = $('evolucion');
   if (evolucion) activarGrafico(evolucion, clima.serie, { horaLarga: (t) => hora(new Date(t * 1000), zona) });
@@ -892,6 +1065,124 @@ function alTocarResultado(e) {
     return;
   }
   if (e.target.closest('[data-brujula]')) alTocarBrujulaGuia();
+}
+
+// ---------- Escena 3D ----------
+
+async function iniciarEscena() {
+  try {
+    // ?plano en la dirección fuerza la ilustración sin 3D (aparatos lentos)
+    if (new URLSearchParams(location.search).has('plano')) throw new Error('sin 3D a pedido');
+    const { crearEscena } = await import('./escena.js');
+    estado.escena = crearEscena($('lienzo3d'), { alPintar: pintarSobreEscena });
+  } catch {
+    estado.escena = null;
+    $('lienzo3d').hidden = true;
+    document.querySelector('.vistas').hidden = true;
+    $('escena').classList.add('sin-3d');
+  }
+}
+
+/** Mueve la simulación a un minuto contado desde la puesta del sol. */
+function ponerMinuto(min) {
+  const r = estado.ultimo;
+  if (!r) return;
+  const ms = r.atardecer.valueOf() + min * 60000;
+  const s = solEn(ms, r.lat, r.lon);
+  if (estado.escena) estado.escena.ponerSol({ azimut: s.azimut, altura: s.altura, subsolar: puntoSubsolar(new Date(ms)) });
+  $('tiempo-hora').textContent = hora(new Date(ms), r.clima.zona);
+  let texto;
+  if (s.geometrica <= -0.833 && !(r.terreno && bordeDelSol(s.geometrica) > horizonteEn(r.terreno.perfil, s.azimut).angulo)) {
+    texto = 'Sol bajo el horizonte';
+  } else if (r.terreno) {
+    const h = horizonteEn(r.terreno.perfil, s.azimut).angulo;
+    const sobra = bordeDelSol(s.geometrica) - h;
+    texto = sobra > 0 ? `Sol a la vista, ${coma(sobra)}° sobre ${h > 1.5 ? 'la cresta' : 'el horizonte'}` : 'Sol tras la montaña';
+  } else {
+    texto = `Sol a ${coma(Math.max(0, s.altura))}° de altura`;
+  }
+  $('tiempo-estado').textContent = texto;
+}
+
+function actualizarEscena(r) {
+  const barra = $('tiempo-barra');
+  $('tiempo').hidden = false;
+  const total = MIN_ANTES + MIN_DESPUES;
+  const marcas = [];
+  const ahoraMin = Math.round((r.ahora - r.atardecer) / 60000);
+  if (ahoraMin >= -MIN_ANTES && ahoraMin <= MIN_DESPUES) marcas.push({ min: ahoraMin, texto: 'ahora' });
+  if (hayMontana(r)) marcas.push({ min: -Math.round(r.montana.adelantoMin), texto: 'montaña' });
+  marcas.push({ min: 0, texto: 'puesta' });
+  marcas.sort((a, b) => a.min - b.min);
+  // cada rótulo va en la primera fila donde no pisa al anterior
+  const ultimo = [-Infinity, -Infinity, -Infinity];
+  let filas = 1;
+  $('tiempo-marcas').innerHTML = marcas
+    .map((m) => {
+      const x = ((m.min + MIN_ANTES) / total) * 100;
+      let fila = ultimo.findIndex((previo) => x - previo >= 19);
+      if (fila < 0) fila = 2;
+      ultimo[fila] = x;
+      filas = Math.max(filas, fila + 1);
+      return `<button type="button" data-min="${m.min}" class="fila-${fila}" style="--x:${(x / 100).toFixed(4)}">${m.texto}</button>`;
+    })
+    .join('');
+  $('tiempo-marcas').dataset.filas = String(filas);
+
+  if (estado.minutoDe !== r.id || !estado.minutoTocado) {
+    estado.minutoDe = r.id;
+    const base = hayMontana(r) ? -r.montana.adelantoMin - 12 : -14;
+    barra.value = String(Math.max(-MIN_ANTES, Math.min(MIN_DESPUES, Math.round(base))));
+  }
+
+  const escena = estado.escena;
+  if (escena) {
+    const camino = [];
+    for (let min = -300; min <= 30; min += 10) {
+      const t = r.atardecer.valueOf() + min * 60000;
+      const s = solEn(t, r.lat, r.lon);
+      if (s.altura < -2) continue;
+      camino.push({ azimut: s.azimut, altura: s.altura, hora: formato({ minute: 'numeric' }, r.clima.zona).format(new Date(t)) === '0' });
+    }
+    escena.ponerTrayecto(camino);
+    if (r.terreno && estado.terrenoPuesto !== r.terreno) {
+      estado.terrenoPuesto = r.terreno;
+      escena.ponerRelieve(r.terreno.relieve);
+      escena.soltarMirada();
+      escena.mirarA(r.montana && r.montana.azimut !== null ? r.montana.azimut : r.azimut, { forzar: true });
+      for (const b of document.querySelectorAll('[data-vista]')) b.disabled = false;
+      if (!estado.vistaElegida) cambiarVista('pov');
+    }
+  }
+  ponerMinuto(Number(barra.value));
+}
+
+async function cambiarVista(vista) {
+  if (!estado.escena) return;
+  if (!(await estado.escena.ponerVista(vista))) return;
+  for (const b of document.querySelectorAll('[data-vista]')) b.setAttribute('aria-selected', String(b.dataset.vista === vista));
+  $('escena').dataset.vista = vista;
+}
+
+/** Rótulos sobre la escena: los rumbos en la vista desde los ojos y el norte en la aérea. */
+function pintarSobreEscena(info) {
+  const norte = $('norte');
+  norte.hidden = info.vista !== 'arriba';
+  if (info.vista === 'arriba') norte.style.setProperty('--giro', `${(-info.rumbo).toFixed(1)}deg`);
+  const caja = $('rumbos');
+  if (info.vista !== 'pov') {
+    if (caja.firstChild) caja.textContent = '';
+    return;
+  }
+  const mitad = info.campoH / 2;
+  const partes = [];
+  for (let az = 0; az < 360; az += 22.5) {
+    const d = brujula.giro(info.rumbo, az);
+    if (Math.abs(d) > mitad) continue;
+    const x = 50 + (50 * Math.tan(d * RAD)) / Math.tan(mitad * RAD);
+    partes.push(`<span${az % 45 === 0 ? ' class="mayor"' : ''} style="left:${x.toFixed(2)}%">${nombreRumbo(az).sigla}</span>`);
+  }
+  caja.innerHTML = partes.join('');
 }
 
 // ---------- Historial ----------
@@ -1136,7 +1427,10 @@ function alTocarArchivo(e) {
 
 $('archivo').addEventListener('change', (e) => alElegirFoto(e.target.files[0]));
 $('quitar-foto').addEventListener('click', quitarFoto);
-$('mi-ubicacion').addEventListener('click', usarMiUbicacion);
+$('mi-ubicacion').addEventListener('click', () => {
+  estado.lugarManual = false;
+  usarMiUbicacion();
+});
 $('form-buscar').addEventListener('submit', alBuscar);
 $('predecir').addEventListener('click', predecirAhora);
 $('resultado').addEventListener('click', alTocarResultado);
@@ -1149,19 +1443,48 @@ for (const id of ['lat', 'lon']) {
   $(id).addEventListener('input', () => {
     estado.lugar = null;
     estado.lugarDeFoto = false;
+    estado.lugarManual = true;
     origen('origen-lugar', 'Ubicación escrita a mano.');
+    pintarLugarActual();
   });
 }
+$('lugar-actual').addEventListener('click', () => {
+  $('t-lugar').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('buscar').focus({ preventScroll: true });
+});
+document.querySelector('.vistas').addEventListener('click', (e) => {
+  const boton = e.target.closest('[data-vista]');
+  if (!boton || boton.disabled) return;
+  estado.vistaElegida = true;
+  cambiarVista(boton.dataset.vista);
+});
+$('tiempo-barra').addEventListener('input', (e) => {
+  estado.minutoTocado = true;
+  ponerMinuto(Number(e.target.value));
+});
+$('tiempo-marcas').addEventListener('click', (e) => {
+  const boton = e.target.closest('[data-min]');
+  if (!boton) return;
+  estado.minutoTocado = true;
+  $('tiempo-barra').value = boton.dataset.min;
+  ponerMinuto(Number(boton.dataset.min));
+});
 $('momento').addEventListener('input', () => origen('origen-hora', 'Hora escrita a mano.'));
 $('direccion').addEventListener('input', () => origen('origen-direccion', 'Dirección escrita a mano.'));
 
+pintarHistorial();
+pintarArchivo();
+
+// Primero la escena; después el lugar de la última vez y, en paralelo, la
+// ubicación real del aparato, que manda si es otra.
+await iniciarEscena();
 try {
   const guardado = JSON.parse(localStorage.getItem(CLAVE_LUGAR) || 'null');
   if (guardado && Number.isFinite(guardado.lat) && Number.isFinite(guardado.lon)) {
     ponerLugar(guardado.lat, guardado.lon, 'de la última vez', guardado.lugar || null);
+    predecirPronto();
   }
 } catch {
   /* sin almacenamiento: se empieza en blanco */
 }
-pintarHistorial();
-pintarArchivo();
+usarMiUbicacion({ silencioso: true });
