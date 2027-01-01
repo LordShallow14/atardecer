@@ -2,9 +2,10 @@
 <html lang="es">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0d0f1e">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0e0f10">
   <title>Atardecer</title>
+  <meta name="description" content="Simulación del atardecer desde donde estás: relieve, nubes previstas y la hora en que el sol se esconde.">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="icono-192.png">
   <link rel="apple-touch-icon" href="icono-180.png">
@@ -12,90 +13,119 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Atardecer">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
   <link rel="stylesheet" href="estilos.css">
 </head>
 <body>
-  <main>
-    <header class="cabecera">
-      <h1>Atardecer</h1>
-      <p>Sube una foto del cielo y mira si vale la pena salir a verlo.</p>
-    </header>
+  <div class="app">
+    <section class="escena" id="escena" data-vista="globo" aria-label="Simulación del atardecer">
+      <header class="barra">
+        <div class="marca">
+          <h1>Atardecer</h1>
+          <button type="button" id="lugar-actual" class="lugar-actual">Buscando tu ubicación…</button>
+        </div>
+        <div class="vistas" role="tablist" aria-label="Vista de la simulación">
+          <button type="button" role="tab" data-vista="globo" aria-selected="true">Globo</button>
+          <button type="button" role="tab" data-vista="pov" aria-selected="false" disabled>Desde ti</button>
+          <button type="button" role="tab" data-vista="arriba" aria-selected="false" disabled>Desde arriba</button>
+        </div>
+      </header>
 
-    <section class="tarjeta" aria-labelledby="t-foto">
-      <h2 id="t-foto">1. Foto del cielo</h2>
-      <label class="zona-foto" for="archivo">
-        <img id="vista" alt="Foto elegida" hidden>
-        <span id="zona-texto" class="zona-texto">
-          <strong>Elegir o tomar una foto</strong>
-          <small>Mejor mirando hacia donde se pone el sol, con el horizonte a la vista, una a tres horas antes.</small>
-        </span>
-      </label>
-      <input id="archivo" type="file" accept="image/*" class="oculto">
-      <p id="foto-resumen" class="nota" hidden></p>
-      <button id="quitar-foto" type="button" class="enlace" hidden>Quitar la foto</button>
-      <p class="nota tenue">La foto es opcional: sin ella la predicción sale solo del pronóstico.</p>
-    </section>
-
-    <section class="tarjeta" aria-labelledby="t-lugar">
-      <h2 id="t-lugar">2. Lugar y hora</h2>
-
-      <form id="form-buscar" class="fila" role="search">
-        <label class="solo-lector" for="buscar">Buscar ciudad o lugar</label>
-        <input id="buscar" type="search" placeholder="Buscar ciudad o lugar" autocomplete="off" enterkeyhint="search">
-        <button type="submit" class="secundario">Buscar</button>
-      </form>
-      <ul id="lugares" class="lugares" hidden></ul>
-      <button id="mi-ubicacion" type="button" class="secundario ancho">Usar mi ubicación</button>
-
-      <div class="rejilla">
-        <label>Latitud
-          <input id="lat" type="text" inputmode="decimal" placeholder="3.4516" autocomplete="off">
-        </label>
-        <label>Longitud
-          <input id="lon" type="text" inputmode="decimal" placeholder="-76.5320" autocomplete="off">
-        </label>
+      <div class="visor">
+        <canvas id="lienzo3d"></canvas>
+        <canvas id="cielo" class="cielo-plano" width="420" height="250" role="img" aria-label="Ilustración del cielo al atardecer" hidden></canvas>
+        <div id="rumbos" class="rumbos" aria-hidden="true"></div>
+        <div id="norte" class="norte" aria-hidden="true" hidden><span>N</span></div>
+        <p id="escena-estado" class="escena-estado" role="status" hidden></p>
       </div>
-      <p id="origen-lugar" class="origen" hidden></p>
 
-      <div id="datos-foto" hidden>
-        <label>Momento de la foto
-          <input id="momento" type="datetime-local">
-        </label>
-        <p id="origen-hora" class="origen" hidden></p>
-
-        <label>Dirección de la cámara, en grados (opcional)
-          <input id="direccion" type="text" inputmode="decimal" placeholder="270 = oeste" autocomplete="off">
-        </label>
-        <p id="origen-direccion" class="origen" hidden></p>
-        <button id="leer-brujula" type="button" class="secundario ancho" hidden>Leer la dirección con la brújula</button>
-        <p id="brujula-form" class="origen" hidden></p>
+      <div id="tiempo" class="tiempo" hidden>
+        <div class="tiempo-lectura">
+          <strong id="tiempo-hora"></strong>
+          <span id="tiempo-estado"></span>
+        </div>
+        <input id="tiempo-barra" type="range" min="-180" max="40" step="1" value="0" aria-label="Hora de la simulación">
+        <div id="tiempo-marcas" class="tiempo-marcas"></div>
       </div>
     </section>
 
-    <button id="predecir" type="button" class="principal">Predecir el atardecer</button>
-    <p id="estado" class="estado" role="status" hidden></p>
+    <main class="panel">
+      <p id="estado" class="estado" role="status" hidden></p>
+      <section id="resultado" aria-live="polite" hidden></section>
 
-    <section id="resultado" aria-live="polite" hidden></section>
+      <section class="bloque" aria-labelledby="t-lugar">
+        <h2 id="t-lugar">Lugar</h2>
+        <form id="form-buscar" class="fila" role="search">
+          <label class="solo-lector" for="buscar">Buscar ciudad o lugar</label>
+          <input id="buscar" type="search" placeholder="Buscar ciudad o lugar" autocomplete="off" enterkeyhint="search">
+          <button type="submit" class="secundario">Buscar</button>
+        </form>
+        <ul id="lugares" class="lugares" hidden></ul>
+        <div class="rejilla">
+          <label>Latitud
+            <input id="lat" type="text" inputmode="decimal" placeholder="3.4516" autocomplete="off">
+          </label>
+          <label>Longitud
+            <input id="lon" type="text" inputmode="decimal" placeholder="-76.5320" autocomplete="off">
+          </label>
+        </div>
+        <p id="origen-lugar" class="origen" hidden></p>
+        <div class="fila acciones">
+          <button id="mi-ubicacion" type="button" class="secundario">Usar mi ubicación</button>
+          <button id="predecir" type="button" class="principal">Actualizar la predicción</button>
+        </div>
+      </section>
 
-    <section class="tarjeta" aria-labelledby="t-archivo">
-      <h2 id="t-archivo">Tu archivo de atardeceres reales</h2>
-      <p class="nota tenue">Sube fotos de atardeceres que ya viste, varias a la vez. La app lee la fecha y el lugar de cada una, busca el tiempo que hacía ese día y las guarda como referencia: cuando prediga un cielo parecido, te las muestra.</p>
-      <label class="secundario ancho boton-archivo" for="archivo-varias">Importar fotos de atardeceres</label>
-      <input id="archivo-varias" type="file" accept="image/*" multiple class="oculto">
-      <p id="archivo-estado" class="estado" role="status" hidden></p>
-      <div id="archivo-lista"></div>
-      <a id="fotos-publicas" class="enlace" href="https://www.flickr.com/search/?text=atardecer" target="_blank" rel="noopener noreferrer">Ver fotos de atardeceres de otras personas cerca de este lugar (Flickr)</a>
-    </section>
+      <section class="bloque" aria-labelledby="t-foto">
+        <h2 id="t-foto">Foto del cielo</h2>
+        <p class="tenue">Opcional. Una foto del cielo de una a tres horas antes ajusta la predicción con lo que se ve de verdad.</p>
+        <label class="zona-foto" for="archivo">
+          <img id="vista" alt="Foto elegida" hidden>
+          <span id="zona-texto" class="zona-texto">
+            <strong>Elegir o tomar una foto</strong>
+            <small>Mirando hacia donde se pone el sol, con el horizonte a la vista.</small>
+          </span>
+        </label>
+        <input id="archivo" type="file" accept="image/*" class="oculto">
+        <p id="foto-resumen" class="nota" hidden></p>
+        <button id="quitar-foto" type="button" class="enlace" hidden>Quitar la foto</button>
 
-    <section class="tarjeta" aria-labelledby="t-historial">
-      <h2 id="t-historial">Historial</h2>
-      <div id="historial"></div>
-    </section>
+        <div id="datos-foto" hidden>
+          <label>Momento de la foto
+            <input id="momento" type="datetime-local">
+          </label>
+          <p id="origen-hora" class="origen" hidden></p>
+          <label>Dirección de la cámara, en grados
+            <input id="direccion" type="text" inputmode="decimal" placeholder="270 = oeste" autocomplete="off">
+          </label>
+          <p id="origen-direccion" class="origen" hidden></p>
+          <button id="leer-brujula" type="button" class="secundario ancho" hidden>Leer la dirección con la brújula</button>
+          <p id="brujula-form" class="origen" hidden></p>
+        </div>
+      </section>
 
-    <footer>
-      <p>Las fotos no salen de tu dispositivo. El pronóstico viene de Open-Meteo y la imagen de satélite, de NASA GIBS (GOES, NOAA). Es una estimación con probabilidades, no una certeza.</p>
-    </footer>
-  </main>
+      <section class="bloque" aria-labelledby="t-archivo">
+        <h2 id="t-archivo">Tu archivo de atardeceres</h2>
+        <p class="tenue">Sube fotos de atardeceres que ya viste. La app lee la fecha y el lugar de cada una, busca el tiempo que hacía ese día y las guarda: cuando prediga un cielo parecido, te las muestra.</p>
+        <label class="secundario ancho boton-archivo" for="archivo-varias">Importar fotos</label>
+        <input id="archivo-varias" type="file" accept="image/*" multiple class="oculto">
+        <p id="archivo-estado" class="estado" role="status" hidden></p>
+        <div id="archivo-lista"></div>
+        <a id="fotos-publicas" class="enlace" href="https://www.flickr.com/search/?text=atardecer" target="_blank" rel="noopener noreferrer">Fotos de otras personas cerca de este lugar, en Flickr</a>
+      </section>
+
+      <section class="bloque" aria-labelledby="t-historial">
+        <h2 id="t-historial">Historial</h2>
+        <div id="historial"></div>
+      </section>
+
+      <footer>
+        <p>Las fotos no salen de tu dispositivo. Pronóstico de Open-Meteo, satélite de NASA GIBS (GOES, NOAA), relieve de Mapzen en AWS Open Data, costas de Natural Earth y nombre del lugar de BigDataCloud. Es una estimación con probabilidades, no una certeza.</p>
+      </footer>
+    </main>
+  </div>
 
   <script type="module" src="js/app.js"></script>
 </body>
