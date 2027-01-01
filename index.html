@@ -67,6 +67,8 @@
           <input id="direccion" type="text" inputmode="decimal" placeholder="270 = oeste" autocomplete="off">
         </label>
         <p id="origen-direccion" class="origen" hidden></p>
+        <button id="leer-brujula" type="button" class="secundario ancho" hidden>Leer la dirección con la brújula</button>
+        <p id="brujula-form" class="origen" hidden></p>
       </div>
     </section>
 
@@ -75,13 +77,23 @@
 
     <section id="resultado" aria-live="polite" hidden></section>
 
+    <section class="tarjeta" aria-labelledby="t-archivo">
+      <h2 id="t-archivo">Tu archivo de atardeceres reales</h2>
+      <p class="nota tenue">Sube fotos de atardeceres que ya viste, varias a la vez. La app lee la fecha y el lugar de cada una, busca el tiempo que hacía ese día y las guarda como referencia: cuando prediga un cielo parecido, te las muestra.</p>
+      <label class="secundario ancho boton-archivo" for="archivo-varias">Importar fotos de atardeceres</label>
+      <input id="archivo-varias" type="file" accept="image/*" multiple class="oculto">
+      <p id="archivo-estado" class="estado" role="status" hidden></p>
+      <div id="archivo-lista"></div>
+      <a id="fotos-publicas" class="enlace" href="https://www.flickr.com/search/?text=atardecer" target="_blank" rel="noopener noreferrer">Ver fotos de atardeceres de otras personas cerca de este lugar (Flickr)</a>
+    </section>
+
     <section class="tarjeta" aria-labelledby="t-historial">
       <h2 id="t-historial">Historial</h2>
       <div id="historial"></div>
     </section>
 
     <footer>
-      <p>La foto no sale de tu dispositivo. El pronóstico viene de Open-Meteo. Es una estimación con probabilidades, no una certeza.</p>
+      <p>Las fotos no salen de tu dispositivo. El pronóstico viene de Open-Meteo y la imagen de satélite, de NASA GIBS (GOES, NOAA). Es una estimación con probabilidades, no una certeza.</p>
     </footer>
   </main>
 
