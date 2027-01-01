@@ -704,6 +704,13 @@ export function crearEscena(lienzo, { alPintar = () => {}, alFallar = () => {} }
         pedir();
         return listo();
       }
+      // una animación nueva termina la anterior de golpe, para que nadie se quede esperándola
+      if (e.animacion) {
+        const previa = e.animacion;
+        e.animacion = null;
+        previa.paso(1);
+        previa.listo();
+      }
       e.animacion = { inicio: performance.now(), ms, paso, listo };
     });
   }
