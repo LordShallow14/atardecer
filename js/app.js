@@ -642,6 +642,8 @@ function pintarEscenario() {
   const lista = escenariosDe(r);
   const e = lista[Math.min(estado.escenario, lista.length - 1)];
   const cielo = escenaDe(e, { vientoAltas: r.clima.vientos.altas, azimut: r.azimut, semilla: Math.floor(r.atardecer.valueOf() / 86400000) % 997 });
+  // la ilustración va siempre en el panel; arriba, la escena 3D o, si no hay, la misma ilustración
+  pintarCielo($('cielo-ilustrado'), cielo);
   if (estado.escena) {
     estado.escena.ponerCielo(cielo);
   } else {
@@ -980,8 +982,9 @@ function pintarResultado(r) {
 
       <h3>Cielo previsto</h3>
       ${pestanas}
+      <canvas id="cielo-ilustrado" class="cielo" width="420" height="250" role="img" aria-label="Ilustración del cielo previsto al atardecer"></canvas>
       <p id="cielo-pie" class="nota"></p>
-      <p class="tenue">La simulación usa estos datos: la cantidad de nubes de cada capa, la luz y el relieve salen de las fuentes; las formas de las nubes son inventadas.</p>
+      <p class="tenue">La ilustración y la simulación usan estos datos: la cantidad de nubes de cada capa, la luz y el relieve salen de las fuentes; las formas de las nubes son inventadas.</p>
 
       ${bloqueMontana(r)}
 
