@@ -5,7 +5,7 @@ import { pedirClima, pedirConjunto, pedirModelos, buscarLugar } from './clima.js
 import { predecir, puntuarPronostico, categoriaDe } from './puntaje.js';
 import { PESOS } from './pesos.js';
 import { leerExif } from './exif.js';
-import { analizarImagen, describirAnalisis } from './foto.js';
+import { analizarImagen, describirAnalisis, CLASES } from './foto.js';
 import { pintarCielo, escenaDe } from './cielo.js';
 import { cargarSatelite, leerSatelite, VISTA } from './satelite.js';
 import { graficoNubes, activarGrafico, describirEvolucion, CAPAS } from './grafico.js';
@@ -38,6 +38,7 @@ const estado = {
   lugarManual: false, // el lugar lo eligió la persona en esta sesión
   vistaElegida: false,
   minutoTocado: false,
+  capaFoto: 'lectura', // qué se ve sobre la foto: 'lectura' o 'foto'
   minutoDe: null,
   terrenoPuesto: null,
 };
@@ -157,9 +158,9 @@ function avisarEscena(texto) {
 
 let prontoId = 0;
 /** Lanza la predicción en cuanto el lugar queda quieto. */
-function predecirPronto() {
+function predecirPronto(ms = 250) {
   clearTimeout(prontoId);
-  prontoId = setTimeout(predecirAhora, 250);
+  prontoId = setTimeout(predecirAhora, ms);
 }
 
 function lugarEscrito() {
@@ -177,26 +178,22 @@ async function alElegirFoto(fichero) {
 
   let resultado;
   try {
-    resultado = await analizarImagen(fichero);
+    resultado = await analizarImagen(fichero, { detalle: true });
   } catch {
     quitarFoto();
     avisar('No pude abrir esa imagen. Prueba con una foto JPG o PNG.', true);
     return;
   }
   estado.foto = resultado;
+  estado.capaFoto = 'lectura';
 
-  const vista = $('vista');
-  if (vista.src) URL.revokeObjectURL(vista.src);
-  vista.src = URL.createObjectURL(fichero);
-  vista.hidden = false;
-  $('zona-texto').hidden = true;
-  document.querySelector('.zona-foto').classList.add('con-foto');
-  $('quitar-foto').hidden = false;
+  $('zona-foto').hidden = true;
+  $('foto-ayuda').hidden = true;
+  $('lectura-foto').hidden = false;
   $('datos-foto').hidden = false;
-
-  const resumen = $('foto-resumen');
-  resumen.textContent = `Lo que se ve: ${describirAnalisis(resultado.analisis)}`;
-  resumen.hidden = false;
+  pintarLecturaFoto();
+  pintarEfectoFoto(null);
+  $('bloque-foto').scrollIntoView({ behavior: 'smooth', block: 'start' });
 
   // Metadatos de la foto.
   let exif = null;
@@ -247,21 +244,140 @@ async function alElegirFoto(fichero) {
         : 'La foto no trae dirección. Si la sabes, escríbela (270 = oeste).',
     );
   }
+
+  // Con lugar, la predicción se rehace sola con la foto dentro.
+  pintarEfectoFoto(null);
+  if (lugarEscrito()) predecirPronto();
+}
+
+const RGB_CLASES = CLASES.map((c) => [1, 3, 5].map((i) => parseInt(c.color.slice(i, i + 2), 16)));
+const FONDO_RGB = [14, 15, 16];
+
+/** La foto y, encima, la clase que se le dio a cada zona y el horizonte hallado. */
+function pintarLienzoFoto() {
+  const f = estado.foto;
+  if (!f || !f.vista) return;
+  const lienzo = $('foto-lienzo');
+  lienzo.width = f.vista.width;
+  lienzo.height = f.vista.height;
+  const ctx = lienzo.getContext('2d');
+  ctx.drawImage(f.vista, 0, 0);
+  for (const b of document.querySelectorAll('#foto-capas [data-capa]')) {
+    b.setAttribute('aria-selected', String(b.dataset.capa === estado.capaFoto));
+  }
+  if (estado.capaFoto !== 'lectura') return;
+
+  const { tipo, ancho, alto } = f.mapa;
+  const capa = document.createElement('canvas');
+  capa.width = ancho;
+  capa.height = alto;
+  const cc = capa.getContext('2d');
+  const imagen = cc.createImageData(ancho, alto);
+  for (let i = 0; i < tipo.length; i++) {
+    const [r, g, b] = tipo[i] === 0 ? FONDO_RGB : RGB_CLASES[tipo[i]];
+    imagen.data.set([r, g, b, tipo[i] === 0 ? 205 : 175], i * 4);
+  }
+  cc.putImageData(imagen, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(capa, 0, 0, lienzo.width, lienzo.height);
+
+  const a = f.analisis;
+  if (a.horizonteVisible) {
+    // tamaños en píxeles de pantalla, pasados a los del lienzo
+    const k = Math.max(lienzo.width / (lienzo.clientWidth || 343), lienzo.height / (lienzo.clientHeight || 1e9));
+    const y = Math.round(a.horizonteY * lienzo.height);
+    ctx.fillStyle = '#0e0f10';
+    ctx.fillRect(0, y - 2 * k, lienzo.width, 4 * k);
+    ctx.fillStyle = '#ece8e1';
+    ctx.fillRect(0, y - 0.75 * k, lienzo.width, 1.5 * k);
+    ctx.font = `500 ${13 * k}px "IBM Plex Mono", ui-monospace, monospace`;
+    const texto = 'horizonte';
+    const anchoTexto = ctx.measureText(texto).width;
+    const arriba = y + 6 * k + 22 * k > lienzo.height ? y - 28 * k : y + 6 * k;
+    ctx.fillStyle = '#0e0f10';
+    ctx.fillRect(8 * k, arriba, anchoTexto + 12 * k, 22 * k);
+    ctx.fillStyle = '#ece8e1';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(texto, 14 * k, arriba + 11.5 * k);
+  }
+}
+
+/** Todo lo que se leyó en la foto: imagen, reparto del cielo y medidas. */
+function pintarLecturaFoto() {
+  const f = estado.foto;
+  if (!f) return;
+  const a = f.analisis;
+  pintarLienzoFoto();
+  $('foto-resumen').textContent = describirAnalisis(a);
+
+  const c = a.composicion;
+  const hayCielo = a.cobertura !== null && c.otro < 1;
+  const clases = $('foto-clases');
+  const claves = $('foto-claves');
+  clases.hidden = !hayCielo;
+  claves.hidden = !hayCielo;
+  if (!hayCielo) return;
+
+  const cielo = 1 - c.otro;
+  clases.innerHTML = CLASES.slice(1)
+    .map((k) => {
+      const v = Math.round((c[k.id] / cielo) * 100);
+      return `<div class="prob" style="--c: ${k.color}"><span>${k.nombre}</span><div class="prob-barra"><i style="width:${v}%"></i></div><b>${v} %</b></div>`;
+    })
+    .join('');
+
+  let horizonte = 'fuera del encuadre';
+  if (a.horizonteVisible) horizonte = a.horizonteDespejado === null ? 'a la vista' : a.horizonteDespejado >= 0.6 ? 'abierto' : 'cargado';
+  const bruma = a.bruma === null ? 'sin dato' : a.bruma >= 0.6 ? 'mucha' : a.bruma >= 0.3 ? 'algo' : 'poca';
+  const filas = [
+    ['Cielo en el encuadre', `${Math.round(cielo * 100)} %`],
+    ['Nubes en ese cielo', `${Math.round(a.cobertura * 100)} %`],
+    ['Nubes grises', `${Math.round(a.oscuras * 100)} %`],
+    ['Horizonte', horizonte],
+    ['Bruma', bruma],
+    ['Intensidad del color', `${Math.round(f.color)} de 100`],
+  ];
+  claves.innerHTML = filas.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('');
+}
+
+/** Cuánto movió la foto la predicción, o por qué no entró. */
+function pintarEfectoFoto(r) {
+  const el = $('foto-efecto');
+  const f = estado.foto;
+  if (!f) {
+    el.hidden = true;
+    return;
+  }
+  let html;
+  if (!r || r.foto !== f) {
+    html = lugarEscrito()
+      ? 'Cruzando la foto con el pronóstico…'
+      : 'Falta el lugar para cruzar la foto con el pronóstico: usa tu ubicación o busca una ciudad más abajo.';
+  } else if (!f.analisis.esCielo) {
+    html = 'No entró en la predicción: se usa solo el pronóstico.';
+  } else if (r.prediccion.puntajeFoto === null) {
+    const min = (r.atardecer - r.instante) / 60000;
+    html = `No entró en la predicción: la foto es de ${esc(duracion(Math.abs(min) * 60000))} ${min > 0 ? 'antes' : 'después'} del atardecer de ese día. Cuenta más en las dos horas antes de la puesta y deja de contar desde doce horas antes.`;
+  } else {
+    const p = r.prediccion;
+    html = `Sin la foto, la predicción daría <strong>${p.puntajeConsenso}</strong>. La foto sola daría <strong>${p.puntajeFoto}</strong> y pesa ${Math.round(p.pesoFoto * 100)} %. Con las dos: <strong>${p.puntaje}</strong>.`;
+  }
+  el.innerHTML = html;
+  el.hidden = false;
 }
 
 function quitarFoto() {
+  const habia = estado.foto !== null;
   estado.foto = null;
   estado.instante = null;
-  const vista = $('vista');
-  if (vista.src) URL.revokeObjectURL(vista.src);
-  vista.removeAttribute('src');
-  vista.hidden = true;
-  $('zona-texto').hidden = false;
-  document.querySelector('.zona-foto').classList.remove('con-foto');
-  $('quitar-foto').hidden = true;
+  $('zona-foto').hidden = false;
+  $('foto-ayuda').hidden = false;
+  $('lectura-foto').hidden = true;
   $('datos-foto').hidden = true;
-  $('foto-resumen').hidden = true;
+  $('foto-efecto').hidden = true;
   $('archivo').value = '';
+  // La predicción vuelve a ser la del pronóstico solo.
+  if (habia && estado.ultimo && lugarEscrito()) predecirPronto();
 }
 
 // ---------- Lugar ----------
@@ -380,6 +496,7 @@ async function alTocarBrujulaFoto() {
   }
   if (b.rumbo === null) return;
   $('direccion').value = String(Math.round(b.rumbo));
+  if (estado.foto && lugarEscrito()) predecirPronto();
   origen('origen-direccion', `Dirección tomada de la brújula: ${nombreRumbo(b.rumbo).nombre}.`);
 }
 
@@ -979,7 +1096,10 @@ function pintarResultado(r) {
       </header>
 
       ${avisos.length ? `<ul class="avisos">${avisos.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
+    </div>`;
 
+  $('detalle').innerHTML = `
+    <div class="resultado cat-${p.categoria.id}">
       <h3>Cielo previsto</h3>
       ${pestanas}
       <canvas id="cielo-ilustrado" class="cielo" width="420" height="250" role="img" aria-label="Ilustración del cielo previsto al atardecer"></canvas>
@@ -1051,6 +1171,8 @@ function pintarResultado(r) {
       </details>
     </div>`;
   $('resultado').hidden = false;
+  $('detalle').hidden = false;
+  pintarEfectoFoto(r);
 
   actualizarEscena(r);
   pintarEscenario();
@@ -1428,7 +1550,17 @@ function alTocarArchivo(e) {
 
 // ---------- Arranque ----------
 
-$('archivo').addEventListener('change', (e) => alElegirFoto(e.target.files[0]));
+$('archivo').addEventListener('change', (e) => {
+  const fichero = e.target.files[0];
+  e.target.value = ''; // para poder volver a elegir la misma foto
+  alElegirFoto(fichero);
+});
+$('foto-capas').addEventListener('click', (e) => {
+  const boton = e.target.closest('[data-capa]');
+  if (!boton) return;
+  estado.capaFoto = boton.dataset.capa;
+  pintarLienzoFoto();
+});
 $('quitar-foto').addEventListener('click', quitarFoto);
 $('mi-ubicacion').addEventListener('click', () => {
   estado.lugarManual = false;
@@ -1437,6 +1569,7 @@ $('mi-ubicacion').addEventListener('click', () => {
 $('form-buscar').addEventListener('submit', alBuscar);
 $('predecir').addEventListener('click', predecirAhora);
 $('resultado').addEventListener('click', alTocarResultado);
+$('detalle').addEventListener('click', alTocarResultado);
 $('historial').addEventListener('click', alTocarHistorial);
 $('archivo-varias').addEventListener('change', (e) => importarFotos(e.target.files));
 $('archivo-lista').addEventListener('click', alTocarArchivo);
@@ -1472,8 +1605,14 @@ $('tiempo-marcas').addEventListener('click', (e) => {
   $('tiempo-barra').value = boton.dataset.min;
   ponerMinuto(Number(boton.dataset.min));
 });
-$('momento').addEventListener('input', () => origen('origen-hora', 'Hora escrita a mano.'));
-$('direccion').addEventListener('input', () => origen('origen-direccion', 'Dirección escrita a mano.'));
+$('momento').addEventListener('input', () => {
+  origen('origen-hora', 'Hora escrita a mano.');
+  if (estado.foto && lugarEscrito()) predecirPronto(900);
+});
+$('direccion').addEventListener('input', () => {
+  origen('origen-direccion', 'Dirección escrita a mano.');
+  if (estado.foto && lugarEscrito()) predecirPronto(900);
+});
 
 pintarHistorial();
 pintarArchivo();

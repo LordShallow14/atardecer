@@ -10,15 +10,28 @@ const CALIDO = 4; // cielo o nube ya con color de atardecer
 
 import { medirColor } from './archivo.js';
 
+/** Clases de la lectura, en el orden del mapa (el índice es el valor del píxel). */
+export const CLASES = [
+  { id: 'otro', nombre: 'No es cielo', color: '#2a2b2d' },
+  { id: 'azul', nombre: 'Cielo despejado', color: '#338ced' },
+  { id: 'clara', nombre: 'Nube clara', color: '#ece8e1' },
+  { id: 'gris', nombre: 'Nube gris', color: '#85878a' },
+  { id: 'calido', nombre: 'Color de atardecer', color: '#e0a04a' },
+];
+
 const limitar = (x, min = 0, max = 1) => Math.min(max, Math.max(min, x));
 const redondear = (x) => Math.round(x * 100) / 100;
 
 /**
  * Analiza píxeles RGBA (Uint8ClampedArray de un canvas).
  * Devuelve { esCielo, cobertura, oscuras, bruma, horizonteVisible,
- *            horizonteDespejado, fraccionCielo, nocturna, confianza }.
+ *            horizonteDespejado, fraccionCielo, nocturna, confianza,
+ *            composicion, horizonteY }.
+ * `composicion` reparte el encuadre entero (suma 1) entre cielo despejado,
+ * nube clara, nube gris, color de atardecer y lo que no es cielo.
+ * Con `conMapa` añade `mapa`: la clase de cada píxel (Uint8Array).
  */
-export function analizarPixeles(datos, ancho, alto) {
+export function analizarPixeles(datos, ancho, alto, { conMapa = false } = {}) {
   const n = ancho * alto;
   const tipo = new Uint8Array(n);
   const saturacion = new Float32Array(n);
@@ -81,10 +94,21 @@ export function analizarPixeles(datos, ancho, alto) {
   const fraccionCielo = nCielo / n;
   const esCielo = !nocturna && fraccionCielo >= 0.2;
 
+  // Lo que queda bajo el horizonte no cuenta como cielo, aunque tenga su color.
+  for (let i = yh * ancho; i < n; i++) tipo[i] = OTRO;
+  const composicion = {
+    azul: cuenta[AZUL] / n,
+    clara: cuenta[CLARA] / n,
+    gris: cuenta[GRIS] / n,
+    calido: cuenta[CALIDO] / n,
+    otro: 1 - nCielo / n,
+  };
+  const extra = { composicion, horizonteY: yh / alto, ...(conMapa ? { mapa: tipo } : {}) };
+
   if (nCielo === 0) {
     return {
       esCielo: false, cobertura: null, oscuras: null, bruma: null, horizonteVisible: false,
-      horizonteDespejado: null, fraccionCielo: 0, nocturna, confianza: 0,
+      horizonteDespejado: null, fraccionCielo: 0, nocturna, confianza: 0, ...extra,
     };
   }
 
@@ -127,6 +151,7 @@ export function analizarPixeles(datos, ancho, alto) {
     fraccionCielo: redondear(fraccionCielo),
     nocturna,
     confianza: redondear(confianza),
+    ...extra,
   };
 }
 
@@ -154,8 +179,10 @@ export function describirAnalisis(a) {
 /**
  * Carga un archivo de imagen en el navegador, lo reduce y lo analiza.
  * Devuelve { analisis, color (0 a 100, cuánto color de atardecer tiene), miniatura }.
+ * Con `detalle` añade `mapa` ({ tipo, ancho, alto }: la clase de cada píxel)
+ * y `vista` (un lienzo con la foto a tamaño de pantalla) para dibujar la lectura.
  */
-export async function analizarImagen(archivo, { anchoMiniatura = 96 } = {}) {
+export async function analizarImagen(archivo, { anchoMiniatura = 96, detalle = false } = {}) {
   const url = URL.createObjectURL(archivo);
   try {
     const img = new Image();
@@ -171,7 +198,7 @@ export async function analizarImagen(archivo, { anchoMiniatura = 96 } = {}) {
     const ctx = lienzo.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0, ancho, alto);
     const pixeles = ctx.getImageData(0, 0, ancho, alto).data;
-    const analisis = analizarPixeles(pixeles, ancho, alto);
+    const { mapa: tipo, ...analisis } = analizarPixeles(pixeles, ancho, alto, { conMapa: detalle });
     const color = medirColor(pixeles, ancho, alto);
 
     // Miniatura pequeña para el historial.
@@ -180,7 +207,16 @@ export async function analizarImagen(archivo, { anchoMiniatura = 96 } = {}) {
     mini.height = Math.max(8, Math.round((alto * anchoMiniatura) / ancho));
     mini.getContext('2d').drawImage(lienzo, 0, 0, mini.width, mini.height);
 
-    return { analisis, color, miniatura: mini.toDataURL('image/jpeg', 0.7) };
+    const salida = { analisis, color, miniatura: mini.toDataURL('image/jpeg', 0.7) };
+    if (detalle) {
+      const vista = document.createElement('canvas');
+      vista.width = Math.min(720, img.naturalWidth);
+      vista.height = Math.max(8, Math.round((img.naturalHeight * vista.width) / img.naturalWidth));
+      vista.getContext('2d').drawImage(img, 0, 0, vista.width, vista.height);
+      salida.mapa = { tipo, ancho, alto };
+      salida.vista = vista;
+    }
+    return salida;
   } finally {
     URL.revokeObjectURL(url);
   }
