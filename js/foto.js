@@ -1,6 +1,6 @@
-// Análisis de la foto del cielo hecho en el navegador, por color de píxeles.
-// Es gratis y la foto no sale del dispositivo, pero es una estimación gruesa:
-// por eso su confianza nunca pasa de 0.5.
+// Lectura rápida de la foto del cielo por color de píxeles. Es instantánea y no
+// necesita red, pero es gruesa: sirve de primera vista y de respaldo cuando los
+// modelos de visión (vision.js) no cargan. Por eso su confianza no pasa de 0.4.
 
 const OTRO = 0;
 const AZUL = 1; // cielo despejado
@@ -9,6 +9,9 @@ const GRIS = 3; // nube gris, gruesa
 const CALIDO = 4; // cielo o nube ya con color de atardecer
 
 import { medirColor } from './archivo.js';
+
+// Contraste mínimo entre azul y rojo para tomar un píxel por cielo despejado.
+const UMBRAL_AZUL_ROJO = 0.15;
 
 /** Clases de la lectura, en el orden del mapa (el índice es el valor del píxel). */
 export const CLASES = [
@@ -47,7 +50,11 @@ export function analizarPixeles(datos, ancho, alto, { conMapa = false } = {}) {
     const sat = max > 0 ? (max - min) / max : 0;
     lumTotal += lum;
     saturacion[i] = sat;
-    if (lum > 0.12 && b >= r + 0.05 && b >= g - 0.03 && sat >= 0.14) tipo[i] = AZUL;
+    // Azulado no basta para ser cielo limpio: una nube gris sale azulada en la foto.
+    // Cielo despejado es cuando el azul le gana al rojo con holgura.
+    const azulado = lum > 0.12 && b >= r + 0.05 && b >= g - 0.03 && sat >= 0.14;
+    if (azulado && (b - r) / (b + r + 0.004) >= UMBRAL_AZUL_ROJO) tipo[i] = AZUL;
+    else if (azulado && sat < 0.32 && lum >= 0.3) tipo[i] = lum >= 0.6 ? CLARA : GRIS;
     else if (sat < 0.2 && lum >= 0.6) tipo[i] = CLARA;
     else if (sat < 0.22 && lum >= 0.3 && lum < 0.6) tipo[i] = GRIS;
     else if (lum >= 0.4 && r >= b + 0.1 && r >= g && sat >= 0.18) tipo[i] = CALIDO;
@@ -135,7 +142,7 @@ export function analizarPixeles(datos, ancho, alto, { conMapa = false } = {}) {
     }
   }
 
-  let confianza = 0.5;
+  let confianza = 0.4;
   if (fraccionCielo < 0.35) confianza *= 0.7;
   if (obstruccion > 0.35) confianza *= 0.8;
   if (nocturna) confianza = 0.1;
@@ -164,23 +171,28 @@ export function describirAnalisis(a) {
   if (c <= 10) partes.push('cielo casi despejado');
   else if (c >= 90) partes.push('cielo cubierto');
   else partes.push(`nubes en cerca del ${c} % del cielo`);
-  if (a.oscuras >= 0.4) partes.push('muchas de ellas grises y gruesas');
-  else if (a.oscuras >= 0.15) partes.push('algunas grises');
+  if (c >= 90) {
+    if (a.oscuras >= 0.4) partes.push('con nubes grises y gruesas');
+  } else if (c > 10) {
+    if (a.oscuras >= 0.4) partes.push('muchas de ellas grises y gruesas');
+    else if (a.oscuras >= 0.15) partes.push('algunas grises');
+  }
   if (a.bruma !== null && a.bruma >= 0.6) partes.push('aire con bruma');
   if (a.horizonteVisible && a.horizonteDespejado !== null) {
     partes.push(a.horizonteDespejado >= 0.6 ? 'horizonte a la vista y abierto' : 'horizonte a la vista pero cargado');
   } else if (!a.horizonteVisible) {
     partes.push('sin horizonte en el encuadre');
   }
-  const texto = partes.join(', ');
+  const texto = partes.join(', ').replace('cielo cubierto, con nubes', 'cielo cubierto con nubes');
   return `${texto.charAt(0).toUpperCase()}${texto.slice(1)}.`;
 }
 
 /**
  * Carga un archivo de imagen en el navegador, lo reduce y lo analiza.
  * Devuelve { analisis, color (0 a 100, cuánto color de atardecer tiene), miniatura }.
- * Con `detalle` añade `mapa` ({ tipo, ancho, alto }: la clase de cada píxel)
- * y `vista` (un lienzo con la foto a tamaño de pantalla) para dibujar la lectura.
+ * Con `detalle` añade `mapa` ({ tipo, ancho, alto }: la clase de cada píxel),
+ * `vista` (un lienzo con la foto a tamaño de pantalla) para dibujar la lectura
+ * y `crudo` (los píxeles reducidos) para afinarla con los modelos de visión.
  */
 export async function analizarImagen(archivo, { anchoMiniatura = 96, detalle = false } = {}) {
   const url = URL.createObjectURL(archivo);
@@ -215,6 +227,7 @@ export async function analizarImagen(archivo, { anchoMiniatura = 96, detalle = f
       vista.getContext('2d').drawImage(img, 0, 0, vista.width, vista.height);
       salida.mapa = { tipo, ancho, alto };
       salida.vista = vista;
+      salida.crudo = { datos: pixeles, ancho, alto };
     }
     return salida;
   } finally {

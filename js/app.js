@@ -6,6 +6,7 @@ import { predecir, puntuarPronostico, categoriaDe } from './puntaje.js';
 import { PESOS } from './pesos.js';
 import { leerExif } from './exif.js';
 import { analizarImagen, describirAnalisis, CLASES } from './foto.js';
+import { leerConModelo } from './vision.js';
 import { pintarCielo, escenaDe } from './cielo.js';
 import { cargarSatelite, leerSatelite, VISTA } from './satelite.js';
 import { graficoNubes, activarGrafico, describirEvolucion, CAPAS } from './grafico.js';
@@ -186,6 +187,8 @@ async function alElegirFoto(fichero) {
   }
   estado.foto = resultado;
   estado.capaFoto = 'lectura';
+  // La lectura por color sale al instante; los modelos de visión la afinan enseguida.
+  const afinado = afinarFoto(resultado);
 
   $('zona-foto').hidden = true;
   $('foto-ayuda').hidden = true;
@@ -245,9 +248,60 @@ async function alElegirFoto(fichero) {
     );
   }
 
-  // Con lugar, la predicción se rehace sola con la foto dentro.
+  // Con lugar, la predicción se rehace sola con la foto dentro, ya afinada.
+  pintarEfectoFoto(null);
+  await afinado;
+  if (estado.foto !== resultado) return;
   pintarEfectoFoto(null);
   if (lugarEscrito()) predecirPronto();
+}
+
+/** Cambia la lectura por color por la de los modelos de visión, si cargan. */
+async function afinarFoto(f) {
+  f.metodo = 'afinando';
+  f.avance = null;
+  let reloj = 0;
+  try {
+    const lectura = await Promise.race([
+      leerConModelo(f.vista, f.crudo, {
+        alAvance: (p) => {
+          f.avance = p;
+          if (estado.foto === f) pintarMetodoFoto();
+        },
+      }),
+      new Promise((_, rechazar) => {
+        reloj = setTimeout(() => rechazar(new Error('los modelos tardaron demasiado')), 120000);
+      }),
+    ]);
+    const { mapa, ...analisis } = lectura;
+    f.analisis = analisis;
+    f.mapa = { tipo: mapa, ancho: f.crudo.ancho, alto: f.crudo.alto };
+    f.metodo = 'modelo';
+  } catch (error) {
+    console.warn('Sin modelos de visión, queda la lectura por color:', error);
+    f.metodo = 'color';
+  } finally {
+    clearTimeout(reloj);
+  }
+  if (estado.foto === f) pintarLecturaFoto();
+}
+
+/** Con qué se leyó la foto: modelo de visión, o color mientras tanto o de respaldo. */
+function pintarMetodoFoto() {
+  const f = estado.foto;
+  if (!f) return;
+  let texto;
+  if (f.metodo === 'afinando') {
+    const baja = f.avance !== null && f.avance < 1 ? ` Descargando los modelos: ${Math.round(f.avance * 100)} %.` : '';
+    texto = `Primera lectura, por color. Afinándola con el modelo de visión…${baja}`;
+  } else if (f.metodo === 'modelo') {
+    texto = f.analisis.cieloPorRespaldo
+      ? 'Leída con un modelo de visión en tu dispositivo. No separó bien el cielo del resto, así que tómala con reserva.'
+      : 'Leída con un modelo de visión en tu dispositivo.';
+  } else {
+    texto = 'Lectura rápida por color: el modelo de visión no cargó (revisa la conexión y vuelve a elegir la foto). Es menos fiable.';
+  }
+  $('foto-metodo').textContent = texto;
 }
 
 const RGB_CLASES = CLASES.map((c) => [1, 3, 5].map((i) => parseInt(c.color.slice(i, i + 2), 16)));
@@ -309,6 +363,7 @@ function pintarLecturaFoto() {
   const a = f.analisis;
   pintarLienzoFoto();
   $('foto-resumen').textContent = describirAnalisis(a);
+  pintarMetodoFoto();
 
   const c = a.composicion;
   const hayCielo = a.cobertura !== null && c.otro < 1;
@@ -332,7 +387,8 @@ function pintarLecturaFoto() {
   const filas = [
     ['Cielo en el encuadre', `${Math.round(cielo * 100)} %`],
     ['Nubes en ese cielo', `${Math.round(a.cobertura * 100)} %`],
-    ['Nubes grises', `${Math.round(a.oscuras * 100)} %`],
+    ['Nubes grises o gruesas', `${Math.round(a.oscuras * 100)} %`],
+    ...(a.tipoNube && a.cobertura >= 0.1 && a.tipoNube.id !== 'despejado' ? [['Tipo de nube (aprox.)', a.tipoNube.nombre]] : []),
     ['Horizonte', horizonte],
     ['Bruma', bruma],
     ['Intensidad del color', `${Math.round(f.color)} de 100`],
@@ -350,7 +406,9 @@ function pintarEfectoFoto(r) {
   }
   let html;
   if (!r || r.foto !== f) {
-    html = lugarEscrito()
+    html = f.metodo === 'afinando'
+      ? 'Leyendo la foto con el modelo de visión…'
+      : lugarEscrito()
       ? 'Cruzando la foto con el pronóstico…'
       : 'Falta el lugar para cruzar la foto con el pronóstico: usa tu ubicación o busca una ciudad más abajo.';
   } else if (!f.analisis.esCielo) {
