@@ -58,7 +58,7 @@
 
       <section class="bloque" id="bloque-foto" aria-labelledby="t-foto">
         <h2 id="t-foto">Analizar una foto del cielo</h2>
-        <p class="tenue" id="foto-ayuda">Toma o elige una foto del cielo, de una a tres horas antes del atardecer. La app mide cuánto cielo hay, cuántas nubes y de qué tipo, y ajusta la predicción con lo que se ve de verdad.</p>
+        <p class="tenue" id="foto-ayuda">Toma o elige una foto del cielo, de una a tres horas antes del atardecer. Un modelo de visión separa el cielo de lo demás, estima cuánta nube hay y de qué tipo, y la predicción se ajusta con lo que se ve de verdad.</p>
         <label class="zona-foto" id="zona-foto" for="archivo">
           <span class="zona-texto">
             <strong>Elegir o tomar una foto</strong>
@@ -74,6 +74,7 @@
           </div>
           <canvas id="foto-lienzo" class="foto-lienzo" role="img" aria-label="La foto con lo que la app leyó en ella"></canvas>
           <p id="foto-resumen" class="nota"></p>
+          <p id="foto-metodo" class="origen" aria-live="polite"></p>
           <div id="foto-clases" class="probs"></div>
           <dl id="foto-claves" class="claves"></dl>
           <p id="foto-efecto" class="efecto-foto" hidden></p>
@@ -95,7 +96,7 @@
           <button id="leer-brujula" type="button" class="secundario ancho" hidden>Leer la dirección con la brújula</button>
           <p id="brujula-form" class="origen" hidden></p>
         </div>
-        <p class="tenue">La foto no sale de tu dispositivo: se analiza aquí mismo, por el color de sus píxeles. Es una lectura gruesa, no reconoce formas.</p>
+        <p class="tenue">La foto no sale de tu dispositivo: la leen aquí mismo dos modelos de visión que se descargan la primera vez (unos 27 MB) y quedan guardados. Sin conexión se usa una lectura rápida por color, menos fiable.</p>
       </section>
 
       <section id="detalle" hidden></section>
